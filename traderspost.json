@@ -1,0 +1,13 @@
+{
+    "name": "traderspost-go-server",
+    "description": "The server of a trading app on TradersPost, in Go",
+    "server": {
+        "language": "go",
+        "folder": ".",
+        "install": ["go", "mod", "download"],
+        "start": ["go", "run", "."],
+        "demo": ["go", "run", ".", "--demo"],
+        "test": ["go", "test", "./..."],
+        "nameIn": ["go.mod", ".gitignore", "app.go", "README.md"]
+    }
+}

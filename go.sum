@@ -1,0 +1,4 @@
+github.com/TradersPost/traderspost-go-sdk v0.6.0 h1:I0DaOsul1A4lOxpzyXKaeQ61rnPPnjpHs9iliCkPvGg=
+github.com/TradersPost/traderspost-go-sdk v0.6.0/go.mod h1:Y+MpbtHTSGyALfxZ7/Ox35YuHJTqCU04CN0sDcfxXOw=
+github.com/coder/websocket v1.8.17 h1:nA5x7JVYEZI8GU0EG97skw9fhLA7pmsODOSM8En1JdU=
+github.com/coder/websocket v1.8.17/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
