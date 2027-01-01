@@ -7,13 +7,13 @@ import (
 
 	"github.com/TradersPost/traderspost-go-sdk"
 
-	"github.com/TradersPost/traderspost-go-server/server"
+	"github.com/TradersPost/traderspost-go-relay"
 )
 
 func TestAFillIsToldOnceAlsoWhenItWasMissed(t *testing.T) {
 	var told []string
-	a := newAlerts(func(_ context.Context, _ *server.Person, text string) { told = append(told, text) })
-	who := &server.Person{AccountID: "one"}
+	a := newAlerts(func(_ context.Context, _ *relay.Person, text string) { told = append(told, text) })
+	who := &relay.Person{AccountID: "one"}
 	account := traderspost.StreamContext{ConnectionAccountID: "a", Mode: "paper"}
 	order := func(id, filled string) traderspost.Order {
 		price := "200"

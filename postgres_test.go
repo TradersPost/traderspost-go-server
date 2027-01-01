@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TradersPost/traderspost-go-server/server"
+	"github.com/TradersPost/traderspost-go-relay"
 )
 
 // stores are the one in memory and, with TEST_DATABASE_URL, the one in PostgreSQL. Add yours: all must do the same.
-func stores(t *testing.T) map[string]server.Store {
-	all := map[string]server.Store{"memory": server.MemoryStore()}
+func stores(t *testing.T) map[string]relay.Store {
+	all := map[string]relay.Store{"memory": relay.MemoryStore()}
 	address := os.Getenv("TEST_DATABASE_URL")
 	if address == "" {
 		t.Log("PostgreSQL is not tested: TEST_DATABASE_URL is not set.")

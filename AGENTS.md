@@ -20,13 +20,13 @@ For AI coding agents and for people. It is the server of a trading app on [Trade
 | ---- | ------------- |
 | `app.go` | **Your own code starts here.** `allowed`, `scopes` and the settings too |
 | `alerts.go` | An example of your own code: it tells of every fill |
-| `postgres.go` | Keeps the sign-ins in PostgreSQL. `go doc github.com/TradersPost/traderspost-go-server/server.Store` says what another store must do |
+| `postgres.go` | Keeps the sign-ins in PostgreSQL. `go doc github.com/TradersPost/traderspost-go-relay.Store` says what another store must do |
 | `main.go` | Starts the server |
 
 `traderspost.json` has the commands for tools.
 
-The sign-in, the calls, the live data and the encryption are in the package `github.com/TradersPost/traderspost-go-server/server`. `go doc -all github.com/TradersPost/traderspost-go-server/server` shows what it offers.
-Never copy it into this app: `go get github.com/TradersPost/traderspost-go-server/server@latest` brings its fixes.
+The sign-in, the calls, the live data and the encryption are in the package `github.com/TradersPost/traderspost-go-relay`. `go doc -all github.com/TradersPost/traderspost-go-relay` shows what it offers.
+Never copy it into this app: `go get github.com/TradersPost/traderspost-go-relay@latest` brings its fixes.
 
 ## Never break these
 

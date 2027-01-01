@@ -1,10 +1,10 @@
-# go-server-app
+# traderspost-go-server
 
 **The server of a trading app on [TradersPost](https://traderspost.io), in Go, for you and your AI coding agent to build on.** The app talks only to
 this server. The server holds the connection to TradersPost, decides what the app may do, and runs your own code. It can sleep when nobody uses the app,
 or run all day for alerts and strategies.
 
-It uses the package [traderspost-go-server](https://github.com/TradersPost/traderspost-go-server/tree/main/server) and the [TradersPost Go SDK](https://github.com/TradersPost/traderspost-go-sdk).
+It uses the package [traderspost-go-relay](https://github.com/TradersPost/traderspost-go-relay) and the [TradersPost Go SDK](https://github.com/TradersPost/traderspost-go-sdk).
 
 ## Start
 
@@ -66,8 +66,8 @@ It is in [`app.go`](app.go):
 [`alerts.go`](alerts.go) is an example that tells of every fill, also one that happened during an interruption. It prints them: change `notify` to send them where
 you want. What it knows is in memory, so after a restart it starts anew and does not tell of fills from before. Orders and positions are live at brokers that stream them. An account of TradersPost Paper has live prices only.
 
-What all such servers share is the package [`github.com/TradersPost/traderspost-go-server/server`](https://github.com/TradersPost/traderspost-go-server/tree/main/server). You get its
-fixes with `go get github.com/TradersPost/traderspost-go-server/server@latest`.
+What all such servers share is the package [`github.com/TradersPost/traderspost-go-relay`](https://github.com/TradersPost/traderspost-go-relay). You get its
+fixes with `go get github.com/TradersPost/traderspost-go-relay@latest`.
 
 ## Where sign-ins are kept
 
@@ -75,7 +75,7 @@ Without a setting they are in memory, which is fine on your own computer. With `
 They are encrypted with `SECRET` first, so the database alone gives nobody access. Make one with `openssl rand -hex 32`, and keep it out of Git. With another one
 people sign in again.
 
-To keep them somewhere else, such as Redis, write the five functions of `server.Store` for it as [`postgres.go`](postgres.go) does, and add it to the tests in
+To keep them somewhere else, such as Redis, write the five functions of `relay.Store` for it as [`postgres.go`](postgres.go) does, and add it to the tests in
 [`postgres_test.go`](postgres_test.go). You only keep bytes: what is kept, when tokens are renewed and the encryption are not your concern.
 
 ## Settings

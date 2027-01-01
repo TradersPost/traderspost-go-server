@@ -1,5 +1,5 @@
 {
-    "name": "go-server-app",
+    "name": "traderspost-go-server",
     "description": "The server of a trading app on TradersPost, in Go",
     "server": {
         "language": "go",

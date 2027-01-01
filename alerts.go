@@ -11,16 +11,16 @@ import (
 
 	"github.com/TradersPost/traderspost-go-sdk"
 
-	"github.com/TradersPost/traderspost-go-server/server"
+	"github.com/TradersPost/traderspost-go-relay"
 )
 
 // notify is where an alert goes. Here it is only printed. A mail, a text message or a chat goes in its place.
-func notify(_ context.Context, _ *server.Person, text string) {
+func notify(_ context.Context, _ *relay.Person, text string) {
 	log.Print(text)
 }
 
 type alerts struct {
-	notify func(ctx context.Context, who *server.Person, text string)
+	notify func(ctx context.Context, who *relay.Person, text string)
 
 	lock sync.Mutex
 	// filled is how much of each order was filled when it was last heard of.
@@ -29,11 +29,11 @@ type alerts struct {
 	known map[string]bool
 }
 
-func newAlerts(notify func(ctx context.Context, who *server.Person, text string)) *alerts {
+func newAlerts(notify func(ctx context.Context, who *relay.Person, text string)) *alerts {
 	return &alerts{notify: notify, filled: map[string]string{}, known: map[string]bool{}}
 }
 
-func (a *alerts) happened(ctx context.Context, who *server.Person, message traderspost.StreamMessage) {
+func (a *alerts) happened(ctx context.Context, who *relay.Person, message traderspost.StreamMessage) {
 	switch message := message.(type) {
 	case *traderspost.OrderMessage:
 		if order := message.Data.Order; a.news(who, message.Context, order) {
@@ -62,7 +62,7 @@ func (a *alerts) happened(ctx context.Context, who *server.Person, message trade
 }
 
 // news is whether more of the order is filled than was known.
-func (a *alerts) news(who *server.Person, account traderspost.StreamContext, order traderspost.Order) bool {
+func (a *alerts) news(who *relay.Person, account traderspost.StreamContext, order traderspost.Order) bool {
 	if order.Id == nil {
 		return false
 	}
@@ -75,7 +75,7 @@ func (a *alerts) news(who *server.Person, account traderspost.StreamContext, ord
 	return order.FilledQuantity != before && strings.Trim(order.FilledQuantity, "0.") != ""
 }
 
-func keyOf(who *server.Person, account traderspost.StreamContext) string {
+func keyOf(who *relay.Person, account traderspost.StreamContext) string {
 	return who.AccountID + " " + account.ConnectionAccountID + " " + string(account.Mode)
 }
 

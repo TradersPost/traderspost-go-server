@@ -1,7 +1,0 @@
-// For work on this repository: the starter app uses the package in server/ as it is here. A new app has no such file, and gets a released version.
-go 1.26
-
-use (
-	.
-	./server
-)

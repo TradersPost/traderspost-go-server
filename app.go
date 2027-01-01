@@ -11,12 +11,12 @@ import (
 
 	"github.com/TradersPost/traderspost-go-sdk"
 
-	"github.com/TradersPost/traderspost-go-server/server"
+	"github.com/TradersPost/traderspost-go-relay"
 )
 
 // What the client may call: it can read everything, and open the live data. Anything else is refused, orders too. Add what your app needs, one line
 // each, such as {Method: "POST", Path: regexp.MustCompile(`^/v1/connection-accounts/[^/]+/orders$`)}.
-var allowed = []server.Allow{
+var allowed = []relay.Allow{
 	{Method: "GET", Path: regexp.MustCompile(`^/v1(/[A-Za-z0-9%][A-Za-z0-9._~:=!%-]*)+$`)},
 	{Method: "POST", Path: regexp.MustCompile(`^/v1/streaming/sessions$`)},
 }
@@ -35,11 +35,11 @@ type app struct {
 	alerts *alerts
 }
 
-func newApp(ctx context.Context, with server.Config) (*server.Server, error) {
+func newApp(ctx context.Context, with relay.Config) (*relay.Relay, error) {
 	a := &app{alerts: newAlerts(notify)}
-	with.Name, with.Allowed, with.Scopes = "go-server-app", allowed, scopes
+	with.Name, with.Allowed, with.Scopes = "traderspost-go-server", allowed, scopes
 	with.Start, with.Happened, with.Before = a.start, a.happened, a.before
-	s, err := server.New(ctx, with)
+	s, err := relay.New(ctx, with)
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +50,7 @@ func newApp(ctx context.Context, with server.Config) (*server.Server, error) {
 
 // start is called when your code begins for a person: when they open the app, or with ALWAYS_ON as soon as they signed in and after each restart.
 // What it subscribes to goes on until they close the app, or with ALWAYS_ON for as long as they are signed in.
-func (a *app) start(who *server.Person) {
+func (a *app) start(who *relay.Person) {
 	who.Subscribe(traderspost.TradingStream, traderspost.TradingSubscription())
 	// Prices for a strategy of your own come the same way, from the data of TradersPost or of a broker account:
 	//
@@ -60,18 +60,18 @@ func (a *app) start(who *server.Person) {
 }
 
 // happened gets all of it, in order: orders, positions and prices. who.Client is the SDK for the person.
-func (a *app) happened(ctx context.Context, who *server.Person, message traderspost.StreamMessage) {
+func (a *app) happened(ctx context.Context, who *relay.Person, message traderspost.StreamMessage) {
 	a.alerts.happened(ctx, who, message)
 }
 
-// before is called before the client changes something, such as an order. Refuse it with server.Refuse, or change its Body.
-func (a *app) before(_ context.Context, _ *server.Change) error {
+// before is called before the client changes something, such as an order. Refuse it with relay.Refuse, or change its Body.
+func (a *app) before(_ context.Context, _ *relay.Change) error {
 	return nil
 }
 
 // hello is a call of your own.
-func (a *app) hello(w http.ResponseWriter, _ *http.Request, who *server.Person) error {
-	server.WriteJSON(w, http.StatusOK, map[string]string{"hello": who.Name})
+func (a *app) hello(w http.ResponseWriter, _ *http.Request, who *relay.Person) error {
+	relay.WriteJSON(w, http.StatusOK, map[string]string{"hello": who.Name})
 
 	return nil
 }
@@ -81,7 +81,7 @@ const clientAddresses = "http://localhost/ http://127.0.0.1/ com.example.traders
 
 type settings struct {
 	host, port, database string
-	server.Config
+	relay.Config
 }
 
 func fromEnvironment(arguments []string) settings {
@@ -97,7 +97,7 @@ func fromEnvironment(arguments []string) settings {
 		port: port,
 		// Without a database sign-ins are in memory, and gone when the server stops.
 		database: os.Getenv("DATABASE_URL"),
-		Config: server.Config{
+		Config: relay.Config{
 			API:             cmp.Or(os.Getenv("TRADERSPOST_BASE_URL"), api),
 			Address:         cmp.Or(os.Getenv("ADDRESS"), "http://127.0.0.1:"+port),
 			ClientAddresses: strings.Fields(cmp.Or(os.Getenv("CLIENT_ADDRESSES"), clientAddresses)),

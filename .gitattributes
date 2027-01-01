@@ -1,7 +1,0 @@
-# What `tp new` leaves out of a new app: the package is a dependency there.
-/server export-ignore
-/go.work export-ignore
-/go.work.sum export-ignore
-/.gitattributes export-ignore
-/.github/README.md export-ignore
-/.github/workflows/server.yml export-ignore

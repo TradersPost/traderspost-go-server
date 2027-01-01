@@ -1,4 +1,4 @@
-// Where the sign-ins are kept, in PostgreSQL. To keep them somewhere else, write the five functions of server.Store for it and give that in main.go.
+// Where the sign-ins are kept, in PostgreSQL. To keep them somewhere else, write the five functions of relay.Store for it and give that in main.go.
 
 package main
 
