@@ -13,6 +13,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/TradersPost/traderspost-go-sdk"
 )
@@ -52,6 +53,9 @@ type Config struct {
 
 	// HTTPClient sends the calls. Leave it out: the one that is made here never sends a call twice.
 	HTTPClient *http.Client
+
+	// Shorter in the tests.
+	claimLasts, claimEvery time.Duration
 }
 
 // Allow is a call that the client may make.

@@ -67,13 +67,18 @@ type relay struct {
 	ctx     context.Context
 	working sync.WaitGroup
 	linger  time.Duration
+	// The claim on a person's own code lasts this long, and is made again this often.
+	claimLasts, claimEvery time.Duration
 
 	lock   sync.Mutex
 	people map[string]*Person
 }
 
 func newRelay(ctx context.Context, g *gate) *relay {
-	return &relay{gate: g, ctx: ctx, linger: lingerLasts, people: map[string]*Person{}}
+	return &relay{
+		claimLasts: cmp.Or(g.app.claimLasts, claimLasts), claimEvery: cmp.Or(g.app.claimEvery, claimEvery),
+		gate: g, ctx: ctx, linger: lingerLasts, people: map[string]*Person{},
+	}
 }
 
 // Person is a TradersPost account that is signed in, with the permissions it gave, on one or more devices.

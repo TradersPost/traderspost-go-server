@@ -42,8 +42,8 @@ const (
 	registeredLasts = 29 * 24 * time.Hour
 	// A token that ends this soon is renewed first.
 	renewBefore = time.Minute
-	// A renewal is one call and a save, and no other process renews meanwhile.
-	renewalLasts = requestTimeout + 2*storeWait
+	// A renewal is one call, a look in the store and a few tries to save, and no other process renews meanwhile.
+	renewalLasts = requestTimeout + 4*storeWait
 	// How long a process goes on with a sign-in that ended in another one.
 	checkEvery = time.Minute
 )

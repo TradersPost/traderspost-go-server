@@ -186,6 +186,38 @@ func TestAServerThatIsAlwaysOnGoesOnAfterARestart(t *testing.T) {
 	equal(t, string(raw), "1")
 }
 
+func TestAnotherProcessWaitsForCodeThatIsSlowToStop(t *testing.T) {
+	store := MemoryStore()
+	_, fake := startLive(t, nil)
+	started, goOn := make(chan string, 2), make(chan struct{})
+	process := func(name string) (client, func()) {
+		return fake.process(func(with *Config) {
+			yourCode(nil)(with)
+			with.Store, with.Secret = store, secret
+			with.claimLasts, with.claimEvery = 100*time.Millisecond, 20*time.Millisecond
+			with.Start = func(*Person) {
+				started <- name
+				if name == "one" {
+					<-goOn
+				}
+			}
+		})
+	}
+	one, stop := process("one")
+	one.signIn()
+	equal(t, <-started, "one")
+	process("two") // which finds the person in the store
+	go stop()
+	select {
+	case <-started:
+		close(goOn)
+		t.Fatal("Both run at the same time.")
+	case <-time.After(400 * time.Millisecond):
+	}
+	close(goOn)
+	equal(t, <-started, "two")
+}
+
 func TestAClientCanUseAnyProcess(t *testing.T) {
 	store := MemoryStore()
 	_, fake := startLive(t, nil)

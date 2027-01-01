@@ -16,7 +16,7 @@ import (
 
 const (
 	// A process that dies without a word keeps its people this long. Then another process goes on.
-	claimLasts = 45 * time.Second
+	claimLasts = time.Minute
 	claimEvery = 15 * time.Second
 	// What your own code may be behind.
 	ownBehind = 8192
@@ -79,7 +79,19 @@ func (p *Person) work() {
 	var running *own
 	var claimed time.Time
 	end := func() {
-		p.end(running)
+		running.stop()
+		// The claim stays until your own code has stopped. Otherwise two processes could do the same.
+		for stopped := false; !stopped; {
+			select {
+			case <-running.ended:
+				stopped = true
+			case <-time.After(p.relay.claimEvery):
+				if mine, err := vault.claim(context.Background(), key, holder, p.relay.claimLasts); err != nil || !mine {
+					log.Printf("Your own code is slow to stop, and may run in another process by now: %v", err)
+				}
+			}
+		}
+		p.ended()
 		running = nil
 		vault.giveBack(key, holder)
 	}
@@ -99,12 +111,12 @@ func (p *Person) work() {
 			continue
 		}
 		asked := time.Now()
-		mine, err := vault.claim(p.ctx, key, holder)
+		mine, err := vault.claim(p.ctx, key, holder, p.relay.claimLasts)
 		switch {
 		case err != nil && p.ctx.Err() == nil:
 			log.Printf("The store did not say who runs your own code: %v", err)
-			// Nobody else gets the claim before it is over.
-			mine = running != nil && time.Since(claimed) < claimLasts-claimEvery
+			// Nobody else gets the claim before it is over. It stops while there is time to ask once more.
+			mine = running != nil && time.Since(claimed) < p.relay.claimLasts-p.relay.claimEvery-storeWait
 		case mine:
 			claimed = asked
 		}
@@ -117,16 +129,16 @@ func (p *Person) work() {
 		select {
 		case <-p.ctx.Done():
 		case <-p.look:
-		case <-time.After(claimEvery):
+		case <-time.After(p.relay.claimEvery):
 		}
 	}
 }
 
-func (v *vault) claim(ctx context.Context, key, holder string) (bool, error) {
+func (v *vault) claim(ctx context.Context, key, holder string, lasts time.Duration) (bool, error) {
 	ctx, stop := context.WithTimeout(ctx, storeWait)
 	defer stop()
 
-	return v.Claim(ctx, key, holder, claimLasts)
+	return v.Claim(ctx, key, holder, lasts)
 }
 
 // begin starts your own code. It has a queue of its own, so slow code holds up no device.
@@ -150,10 +162,8 @@ func (p *Person) begin() *own {
 	return o
 }
 
-// end stops your own code, and waits for what it is doing. Otherwise two processes could do the same.
-func (p *Person) end(o *own) {
-	o.stop()
-	<-o.ended
+// ended takes away what your own code subscribed to.
+func (p *Person) ended() {
 	p.lock.Lock()
 	p.own.Store(nil)
 	for endpoint, owned := range p.owned {
