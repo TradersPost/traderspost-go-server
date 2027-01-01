@@ -11,7 +11,7 @@ import (
 
 	"github.com/TradersPost/traderspost-go-sdk"
 
-	"traderspost-go-server/server"
+	"github.com/TradersPost/traderspost-go-server/server"
 )
 
 // What the client may call: it can read everything, and open the live data. Anything else is refused, orders too. Add what your app needs, one line
@@ -37,7 +37,7 @@ type app struct {
 
 func newApp(ctx context.Context, with server.Config) (*server.Server, error) {
 	a := &app{alerts: newAlerts(notify)}
-	with.Name, with.Allowed, with.Scopes = "traderspost-go-server", allowed, scopes
+	with.Name, with.Allowed, with.Scopes = "go-server-app", allowed, scopes
 	with.Start, with.Happened, with.Before = a.start, a.happened, a.before
 	s, err := server.New(ctx, with)
 	if err != nil {

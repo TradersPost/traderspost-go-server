@@ -1,4 +1,4 @@
-module traderspost-go-server
+module go-server-app
 
 go 1.26
 

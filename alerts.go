@@ -11,7 +11,7 @@ import (
 
 	"github.com/TradersPost/traderspost-go-sdk"
 
-	"traderspost-go-server/server"
+	"github.com/TradersPost/traderspost-go-server/server"
 )
 
 // notify is where an alert goes. Here it is only printed. A mail, a text message or a chat goes in its place.

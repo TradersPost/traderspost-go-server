@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"traderspost-go-server/server"
+	"github.com/TradersPost/traderspost-go-server/server"
 )
 
 // stores are the one in memory and, with TEST_DATABASE_URL, the one in PostgreSQL. Add yours: all must do the same.

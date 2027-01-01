@@ -7,7 +7,7 @@ import (
 
 	"github.com/TradersPost/traderspost-go-sdk"
 
-	"traderspost-go-server/server"
+	"github.com/TradersPost/traderspost-go-server/server"
 )
 
 func TestAFillIsToldOnceAlsoWhenItWasMissed(t *testing.T) {

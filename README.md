@@ -1,10 +1,10 @@
-# traderspost-go-server
+# go-server-app
 
 **The server of a trading app on [TradersPost](https://traderspost.io), in Go, for you and your AI coding agent to build on.** The app talks only to
 this server. The server holds the connection to TradersPost, decides what the app may do, and runs your own code. It can sleep when nobody uses the app,
 or run all day for alerts and strategies.
 
-It uses the [TradersPost Go SDK](https://github.com/TradersPost/traderspost-go-sdk).
+It uses the package [traderspost-go-server](https://github.com/TradersPost/traderspost-go-server/tree/main/server) and the [TradersPost Go SDK](https://github.com/TradersPost/traderspost-go-sdk).
 
 ## Start
 
@@ -66,7 +66,8 @@ It is in [`app.go`](app.go):
 [`alerts.go`](alerts.go) is an example that tells of every fill, also one that happened during an interruption. It prints them: change `notify` to send them where
 you want. What it knows is in memory, so after a restart it starts anew and does not tell of fills from before. Orders and positions are live at brokers that stream them. An account of TradersPost Paper has live prices only.
 
-What is shared by all such servers is in [`server/`](server). You need not change it.
+What all such servers share is the package [`github.com/TradersPost/traderspost-go-server/server`](https://github.com/TradersPost/traderspost-go-server/tree/main/server). You get its
+fixes with `go get github.com/TradersPost/traderspost-go-server/server@latest`.
 
 ## Where sign-ins are kept
 
