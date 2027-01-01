@@ -2,26 +2,86 @@ package main
 
 import (
 	"cmp"
-	"encoding/json"
-	"errors"
-	"log"
+	"context"
 	"net/http"
 	"os"
-	"path"
+	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/TradersPost/traderspost-go-sdk"
+
+	"github.com/TradersPost/traderspost-go-relay"
 )
+
+// What the client may call: it can read everything, and open the live data. Anything else is refused, orders too. Add what your app needs, one line
+// each, such as {Method: "POST", Path: regexp.MustCompile(`^/v1/connection-accounts/[^/]+/orders$`)}.
+var allowed = []relay.Allow{
+	{Method: "GET", Path: regexp.MustCompile(`^/v1(/[A-Za-z0-9%][A-Za-z0-9._~:=!%-]*)+$`)},
+	{Method: "POST", Path: regexp.MustCompile(`^/v1/streaming/sessions$`)},
+}
+
+// What the client may ask for. Trading with real money is not in it.
+var scopes = []traderspost.Scope{
+	traderspost.ScopeReadAccount,
+	traderspost.ScopeReadTrading,
+	traderspost.ScopeWriteTradingPaper,
+	traderspost.ScopeStreamMarket,
+	traderspost.ScopeStreamTrading,
+}
+
+// app is your own code. Your server starts here.
+type app struct {
+	alerts *alerts
+}
+
+func newApp(ctx context.Context, with relay.Config) (*relay.Relay, error) {
+	a := &app{alerts: newAlerts(notify)}
+	with.Name, with.Allowed, with.Scopes = "traderspost-go-server", allowed, scopes
+	with.Start, with.Happened, with.Before = a.start, a.happened, a.before
+	s, err := relay.New(ctx, with)
+	if err != nil {
+		return nil, err
+	}
+	s.Handle("GET /hello", a.hello)
+
+	return s, nil
+}
+
+// start is called when your code begins for a person: when they open the app, or with ALWAYS_ON as soon as they signed in and after each restart.
+// What it subscribes to goes on until they close the app, or with ALWAYS_ON for as long as they are signed in.
+func (a *app) start(who *relay.Person) {
+	who.Subscribe(traderspost.TradingStream, traderspost.TradingSubscription())
+	// Prices for a strategy of your own come the same way, from the data of TradersPost or of a broker account:
+	//
+	//	bars := traderspost.BarSubscription("1m", "AAPL")
+	//	bars.Sources = []string{"traderspost"}
+	//	who.Subscribe(traderspost.MarketStream, bars)
+}
+
+// happened gets all of it, in order: orders, positions and prices. who.Client is the SDK for the person.
+func (a *app) happened(ctx context.Context, who *relay.Person, message traderspost.StreamMessage) {
+	a.alerts.happened(ctx, who, message)
+}
+
+// before is called before the client changes something, such as an order. Refuse it with relay.Refuse, or change its Body.
+func (a *app) before(_ context.Context, _ *relay.Change) error {
+	return nil
+}
+
+// hello is a call of your own.
+func (a *app) hello(w http.ResponseWriter, _ *http.Request, who *relay.Person) error {
+	relay.WriteJSON(w, http.StatusOK, map[string]string{"hello": who.Name})
+
+	return nil
+}
 
 // Where a sign-in may go back to: the client of this app, in a browser on this computer and on a phone. The last is the `scheme` in its app.json.
 const clientAddresses = "http://localhost/ http://127.0.0.1/ com.example.traderspostgoserver://signed-in"
 
 type settings struct {
-	host, port string
-	// api is the address of TradersPost, and address that of this server.
-	api, address    string
-	clientAddresses []string
+	host, port, database string
+	relay.Config
 }
 
 func fromEnvironment(arguments []string) settings {
@@ -33,115 +93,16 @@ func fromEnvironment(arguments []string) settings {
 	port := cmp.Or(os.Getenv("PORT"), "8000")
 
 	return settings{
-		host:            cmp.Or(os.Getenv("HOST"), "127.0.0.1"),
-		port:            port,
-		api:             cmp.Or(os.Getenv("TRADERSPOST_BASE_URL"), api),
-		address:         cmp.Or(os.Getenv("ADDRESS"), "http://127.0.0.1:"+port),
-		clientAddresses: strings.Fields(cmp.Or(os.Getenv("CLIENT_ADDRESSES"), clientAddresses)),
+		host: cmp.Or(os.Getenv("HOST"), "127.0.0.1"),
+		port: port,
+		// Without a database sign-ins are in memory, and gone when the server stops.
+		database: os.Getenv("DATABASE_URL"),
+		Config: relay.Config{
+			API:             cmp.Or(os.Getenv("TRADERSPOST_BASE_URL"), api),
+			Address:         cmp.Or(os.Getenv("ADDRESS"), "http://127.0.0.1:"+port),
+			ClientAddresses: strings.Fields(cmp.Or(os.Getenv("CLIENT_ADDRESSES"), clientAddresses)),
+			Secret:          os.Getenv("SECRET"),
+			AlwaysOn:        os.Getenv("ALWAYS_ON") == "true",
+		},
 	}
-}
-
-type app struct {
-	gate *gate
-}
-
-// hello is a call of your own, made with the SDK for the person who is signed in. Your server starts here.
-func (a *app) hello(w http.ResponseWriter, r *http.Request) error {
-	client, err := a.gate.traderspost(r)
-	if err != nil {
-		return err
-	}
-	account, err := client.Account.Get(r.Context())
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"hello": account.Name})
-
-	return nil
-}
-
-func newApp(with settings, client *http.Client) http.Handler {
-	a := &app{gate: newGate(with, "traderspost-go-server", client)}
-	mux := http.NewServeMux()
-	mux.Handle("GET /hello", handler(a.hello))
-	a.gate.addRoutes(mux)
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Any page may ask, as only the client has a token. There are no cookies.
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Expose-Headers", "*")
-		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
-			w.Header().Set("Access-Control-Allow-Headers", r.Header.Get("Access-Control-Request-Headers"))
-			w.Header().Set("Access-Control-Max-Age", "600")
-			w.WriteHeader(http.StatusNoContent)
-
-			return
-		}
-		// The mux would tidy up a path such as /v1/a/../b and redirect to it. These calls are judged as they came, and never redirected.
-		if strings.HasPrefix(r.RequestURI, "/v1/") {
-			handler(a.gate.passOn).ServeHTTP(w, r)
-
-			return
-		}
-		if asked := r.URL.EscapedPath(); path.Clean(asked) != strings.TrimSuffix(asked, "/") && asked != "/" {
-			http.NotFound(w, r)
-
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
-}
-
-// handler answers a request, or returns the error that says why not.
-type handler func(w http.ResponseWriter, r *http.Request) error
-
-func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	err := h(w, r)
-	if err == nil {
-		return
-	}
-	var no *refused
-	var failed *traderspost.Error
-	var signIn *traderspost.OAuthError
-	switch {
-	case errors.As(err, &no):
-	case errors.As(err, &failed), errors.As(err, &signIn):
-		// TradersPost refused a call of your own, or did not answer.
-		no = &refused{http.StatusBadGateway, "traderspost_failed", "TradersPost did not do this."}
-		if failed != nil && failed.StatusCode >= 400 {
-			no.status = failed.StatusCode
-		}
-	default:
-		log.Printf("A request failed: %v", err)
-		no = &refused{http.StatusInternalServerError, "failed", "This did not work."}
-	}
-	no.write(w)
-}
-
-// refused is an answer that says no, as TradersPost writes it.
-type refused struct {
-	status       int
-	code, detail string
-}
-
-func (no *refused) Error() string { return no.detail }
-
-func (no *refused) write(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	writeJSON(w, no.status, struct {
-		Type   string `json:"type"`
-		Title  string `json:"title"`
-		Status int    `json:"status"`
-		Code   string `json:"code"`
-		Detail string `json:"detail"`
-	}{"about:blank", no.detail, no.status, no.code, no.detail})
-}
-
-func writeJSON(w http.ResponseWriter, status int, body any) {
-	if w.Header().Get("Content-Type") == "" {
-		w.Header().Set("Content-Type", "application/json")
-	}
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body) // it only fails when the client is gone
 }
