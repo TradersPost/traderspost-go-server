@@ -5,7 +5,7 @@ go 1.26
 require github.com/TradersPost/traderspost-go-sdk v0.7.0
 
 require (
-	github.com/TradersPost/traderspost-go-relay v0.1.2
+	github.com/TradersPost/traderspost-go-relay v0.1.3
 	github.com/jackc/pgx/v5 v5.14.1
 )
 
