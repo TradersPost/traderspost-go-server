@@ -35,18 +35,22 @@ type app struct {
 	alerts *alerts
 }
 
-func newApp(ctx context.Context, with server.Config) http.Handler {
+func newApp(ctx context.Context, with server.Config) (*server.Server, error) {
 	a := &app{alerts: newAlerts(notify)}
 	with.Name, with.Allowed, with.Scopes = "traderspost-go-server", allowed, scopes
-	with.SignedIn, with.Happened, with.Before = a.signedIn, a.happened, a.before
-	s := server.New(ctx, with)
+	with.Start, with.Happened, with.Before = a.start, a.happened, a.before
+	s, err := server.New(ctx, with)
+	if err != nil {
+		return nil, err
+	}
 	s.Handle("GET /hello", a.hello)
 
-	return s
+	return s, nil
 }
 
-// signedIn is called once for each person. What it subscribes to goes on when no app is open.
-func (a *app) signedIn(who *server.Person) {
+// start is called when your code begins for a person: when they open the app, or with ALWAYS_ON as soon as they signed in and after each restart.
+// What it subscribes to goes on until they close the app, or with ALWAYS_ON for as long as they are signed in.
+func (a *app) start(who *server.Person) {
 	who.Subscribe(traderspost.TradingStream, traderspost.TradingSubscription())
 	// Prices for a strategy of your own come the same way, from the data of TradersPost or of a broker account:
 	//
@@ -76,7 +80,7 @@ func (a *app) hello(w http.ResponseWriter, _ *http.Request, who *server.Person) 
 const clientAddresses = "http://localhost/ http://127.0.0.1/ com.example.traderspostgoserver://signed-in"
 
 type settings struct {
-	host, port string
+	host, port, database string
 	server.Config
 }
 
@@ -91,10 +95,14 @@ func fromEnvironment(arguments []string) settings {
 	return settings{
 		host: cmp.Or(os.Getenv("HOST"), "127.0.0.1"),
 		port: port,
+		// Without a database sign-ins are in memory, and gone when the server stops.
+		database: os.Getenv("DATABASE_URL"),
 		Config: server.Config{
 			API:             cmp.Or(os.Getenv("TRADERSPOST_BASE_URL"), api),
 			Address:         cmp.Or(os.Getenv("ADDRESS"), "http://127.0.0.1:"+port),
 			ClientAddresses: strings.Fields(cmp.Or(os.Getenv("CLIENT_ADDRESSES"), clientAddresses)),
+			Secret:          os.Getenv("SECRET"),
+			AlwaysOn:        os.Getenv("ALWAYS_ON") == "true",
 		},
 	}
 }

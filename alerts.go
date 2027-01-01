@@ -1,4 +1,4 @@
-// An example of code that runs with no app open: it tells of every fill. Change notify to send it where you want it.
+// An example of your own code: it tells of every fill. With ALWAYS_ON it does so when no app is open too. Change notify to send it where you want it.
 
 package main
 

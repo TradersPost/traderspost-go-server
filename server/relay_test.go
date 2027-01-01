@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ type fakeSocket struct {
 	*websocket.Conn
 	endpoint, token string
 	asked           chan frame
+	ended           chan struct{}
 	count           int
 }
 
@@ -72,7 +74,8 @@ func (f *fakeStream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	one := &fakeSocket{socket, r.URL.Path[1:], strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), make(chan frame, 100), 0}
+	one := &fakeSocket{socket, r.URL.Path[1:], strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), make(chan frame, 100), make(chan struct{}), 0}
+	defer close(one.ended)
 	one.say(frame{"type": "hello", "protocol": "traderspost.stream.v1", "session_id": "theirs", "expires_at": "2099-01-01T00:00:00Z", "accounts": []any{}, "sources": []any{}})
 	f.changes.Lock()
 	f.sockets = append(f.sockets, one)
@@ -97,6 +100,15 @@ func (f *fakeStream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *fakeSocket) say(message frame) {
 	raw, _ := json.Marshal(message)
 	_ = s.Write(context.Background(), websocket.MessageText, raw)
+}
+
+func (s *fakeSocket) over(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.ended:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("The %s connection to TradersPost is still open.", s.endpoint)
+	}
 }
 
 func (s *fakeSocket) next(t *testing.T, op string) frame {
@@ -148,9 +160,17 @@ func startLive(t *testing.T, change func(*Config)) (client, *fakeStream) {
 	fake := &fakeStream{fakeTradersPost: &fakeTradersPost{refreshTokens: map[string]bool{}, lasts: 3600}, test: t, refused: map[string]bool{}}
 	fake.server = httptest.NewServer(fake)
 	t.Cleanup(fake.server.Close)
+	c, _ := fake.process(change)
+
+	return c, fake
+}
+
+// process starts one process of the app. What it returns ends it, and waits until it is over.
+func (f *fakeStream) process(change func(*Config)) (client, func()) {
+	t, fake := f.test, f
 	with := Config{API: "https://api.test", ClientAddresses: []string{clientAddress}, Allowed: allowed, Scopes: scopes, HTTPClient: &http.Client{Transport: fake}}
-	var s *Server
-	here := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.ServeHTTP(w, r) }))
+	var served atomic.Pointer[Server]
+	here := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { served.Load().ServeHTTP(w, r) }))
 	t.Cleanup(here.Close)
 	with.Address = here.URL
 	if change != nil {
@@ -158,9 +178,13 @@ func startLive(t *testing.T, change func(*Config)) (client, *fakeStream) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
-	s = New(ctx, with)
+	s, err := New(ctx, with)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served.Store(s)
 
-	return client{t, s, fake.fakeTradersPost}, fake
+	return client{t, s, fake.fakeTradersPost}, func() { stop(); s.Wait() }
 }
 
 func (c client) open(token string) map[string]map[string]string {
@@ -291,9 +315,10 @@ func TestAResyncBringsASnapshotToThatDeviceAlone(t *testing.T) {
 	equal(t, one.next()["code"], any("rate_limited"))
 }
 
-func own(heard chan<- traderspost.StreamMessage) func(*Config) {
+func yourCode(heard chan<- traderspost.StreamMessage) func(*Config) {
 	return func(with *Config) {
-		with.SignedIn = func(who *Person) {
+		with.AlwaysOn = true
+		with.Start = func(who *Person) {
 			who.Subscribe(traderspost.TradingStream, traderspost.TradingSubscription())
 			who.Subscribe(traderspost.MarketStream, traderspost.QuoteSubscription("AAPL"))
 		}
@@ -308,7 +333,7 @@ func own(heard chan<- traderspost.StreamMessage) func(*Config) {
 
 func TestYourOwnCodeHearsOrdersAndPricesWithNoDevice(t *testing.T) {
 	heard := make(chan traderspost.StreamMessage, 10)
-	c, fake := startLive(t, own(heard))
+	c, fake := startLive(t, yourCode(heard))
 	c.signIn()
 	for endpoint, kind := range map[string]string{"trading": "order", "market": "quote"} {
 		up := fake.socket(endpoint, 1)
@@ -322,7 +347,7 @@ func TestYourOwnCodeHearsOrdersAndPricesWithNoDevice(t *testing.T) {
 }
 
 func TestYourOwnCodeDoesNotStopTheServer(t *testing.T) {
-	c, fake := startLive(t, own(nil))
+	c, fake := startLive(t, yourCode(nil))
 	one := c.phone(c.signIn(), "trading")
 	up := fake.socket("trading", 1)
 	up.say(order(up.next(t, "subscribe")["given"]))
@@ -333,7 +358,7 @@ func TestYourOwnCodeDoesNotStopTheServer(t *testing.T) {
 
 func TestALostConnectionToTradersPostDisconnectsTheDevices(t *testing.T) {
 	heard := make(chan traderspost.StreamMessage, 10)
-	c, fake := startLive(t, own(heard))
+	c, fake := startLive(t, yourCode(heard))
 	token := c.signIn()
 	one := c.phone(token, "trading")
 	fake.socket("trading", 1).CloseNow()

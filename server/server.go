@@ -30,10 +30,20 @@ type Config struct {
 	// Scopes is what the client may ask for.
 	Scopes []traderspost.Scope
 
-	// SignedIn is called once for each person who signs in, before anything is heard. Call who.Subscribe in it for live data that goes on
-	// when no client is there.
-	SignedIn func(who *Person)
+	// Store keeps the sign-ins, so that they are still there after this server slept or started again, and shares them between processes.
+	// Without one they are in memory, which is for your own computer.
+	Store Store
+	// Secret encrypts what goes into the store: 32 characters or more, and the same in every process. With another one people sign in again.
+	Secret string
+
+	// AlwaysOn keeps your own code running for everybody who is signed in, with no client connected. It needs a host that does not sleep.
+	// Without it your own code runs while a client of the person is connected, and then this server holds nothing open and can sleep.
+	AlwaysOn bool
+	// Start is called when your own code begins for a person, before anything is heard: each time a client connects after there was none, and
+	// with AlwaysOn at the sign-in and when a process starts. Call who.Subscribe in it. With more than one process it runs in one of them.
+	Start func(who *Person)
 	// Happened is called with what who.Subscribe asked for, one message after the other. For one person it is never called twice at a time.
+	// Its ctx ends when your own code must stop for the person, as another process may go on with it.
 	Happened func(ctx context.Context, who *Person, message traderspost.StreamMessage)
 	// Before is called before the client changes something. It can change the body, or refuse the call with an error such as Refuse(...).
 	Before func(ctx context.Context, change *Change) error
@@ -66,17 +76,27 @@ type Server struct {
 	mux  *http.ServeMux
 }
 
-// New makes a server. Its live connections end with ctx.
-func New(ctx context.Context, with Config) *Server {
+// New makes a server. Its live connections and your own code end with ctx. It connects to nothing before it is needed.
+func New(ctx context.Context, with Config) (*Server, error) {
 	if with.HTTPClient == nil {
 		with.HTTPClient = newHTTPClient()
 	}
-	s := &Server{gate: newGate(with), mux: http.NewServeMux()}
-	s.gate.relay = newRelay(ctx, s.gate)
-	s.gate.addRoutes(s.mux)
+	gate, err := newGate(with)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{gate: gate, mux: http.NewServeMux()}
+	gate.relay = newRelay(ctx, gate)
+	gate.addRoutes(s.mux)
+	if with.AlwaysOn {
+		gate.relay.working.Go(gate.relay.watch)
+	}
 
-	return s
+	return s, nil
 }
+
+// Wait returns when your own code has stopped for everybody, after the ctx of New ended. Another process can then go on with it at once.
+func (s *Server) Wait() { s.gate.relay.working.Wait() }
 
 // Handle adds a call of your own, such as "GET /hello", for people who are signed in.
 func (s *Server) Handle(pattern string, answer func(w http.ResponseWriter, r *http.Request, who *Person) error) {

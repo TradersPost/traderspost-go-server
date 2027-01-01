@@ -1,7 +1,8 @@
 # traderspost-go-server
 
 **The server of a trading app on [TradersPost](https://traderspost.io), in Go, for you and your AI coding agent to build on.** The app talks only to
-this server. The server holds the connection to TradersPost, decides what the app may do, and runs your own code all day, also when no app is open.
+this server. The server holds the connection to TradersPost, decides what the app may do, and runs your own code. It can sleep when nobody uses the app,
+or run all day for alerts and strategies.
 
 It uses the [TradersPost Go SDK](https://github.com/TradersPost/traderspost-go-sdk).
 
@@ -36,8 +37,20 @@ To the client this server looks like TradersPost: the same sign-in and the same 
 - **The sign-in** goes from the client to this server, on to TradersPost, and back. The tokens of TradersPost stay here. The client gets a token of this server.
 - **Calls** go through this server, which adds the token. It passes on only what `allowed` in [`app.go`](app.go) lists: everything that reads, and opening the live
   data. **Orders are refused until you add them.** A call is sent once and never repeated.
-- **Live prices, orders and positions** go through it too. For each person who is signed in it holds one connection to TradersPost for each kind of data, and all
-  of their devices share it. When it is lost the devices are disconnected as well, so that no app shows old prices as live, and all of them connect again.
+- **Live prices, orders and positions** go through it too. For each person who uses the app it holds one connection to TradersPost for each kind of data, and
+  their devices share it. When it is lost the devices are disconnected as well, so that no app shows old prices as live, and all of them connect again.
+
+## Asleep or always on
+
+**It can sleep, and that is how it starts.** It connects to TradersPost when somebody opens the app, and disconnects half a minute after the last device left. Then
+nothing is open, and a host that stops idle servers can stop it. The next app that connects wakes it, and nobody signs in again. For that it needs a database, as
+below.
+
+**With `ALWAYS_ON=true` your own code runs for everybody who is signed in, with no app open**, and starts by itself after a restart. Use it for alerts and for
+strategies on live prices, on a host that never sleeps.
+
+You can run more than one of it behind any load balancer, with the same database and the same `SECRET`. An app can reach any of them, and your own code runs for
+each person in one of them. When that one dies, another goes on within two minutes.
 
 ## Your own code
 
@@ -45,15 +58,24 @@ It is in [`app.go`](app.go):
 
 | Function | When it runs |
 | -------- | ------------ |
-| `signedIn` | Once for each person. Subscribe here to what your code needs: orders, positions, prices. It goes on when no app is open |
+| `start` | When your code begins for a person: they opened the app, or with `ALWAYS_ON` they signed in or the server started. Subscribe here to orders, positions and prices |
 | `happened` | For each thing that happens, in order. `who.Client` is the TradersPost SDK for the person |
 | `before` | Before the client changes something, such as an order. Refuse it or change it |
 | `hello` | When the client calls `/hello`. Add calls of your own like it |
 
 [`alerts.go`](alerts.go) is an example that tells of every fill, also one that happened during an interruption. It prints them: change `notify` to send them where
-you want. Orders and positions are live at brokers that stream them. An account of TradersPost Paper has live prices only.
+you want. What it knows is in memory, so after a restart it starts anew and does not tell of fills from before. Orders and positions are live at brokers that stream them. An account of TradersPost Paper has live prices only.
 
 What is shared by all such servers is in [`server/`](server). You need not change it.
+
+## Where sign-ins are kept
+
+Without a setting they are in memory, which is fine on your own computer. With `DATABASE_URL` and `SECRET` they are in PostgreSQL, in a table that the server makes.
+They are encrypted with `SECRET` first, so the database alone gives nobody access. Make one with `openssl rand -hex 32`, and keep it out of Git. With another one
+people sign in again.
+
+To keep them somewhere else, such as Redis, write the five functions of `server.Store` for it as [`postgres.go`](postgres.go) does, and add it to the tests in
+[`postgres_test.go`](postgres_test.go). You only keep bytes: what is kept, when tokens are renewed and the encryption are not your concern.
 
 ## Settings
 
@@ -62,6 +84,8 @@ What is shared by all such servers is in [`server/`](server). You need not chang
 | `PORT` and `HOST` | Where it listens: 8000, and only on this computer |
 | `ADDRESS` | Its public address, such as `https://api.example.com`. People come back to it from TradersPost |
 | `CLIENT_ADDRESSES` | Where a sign-in may go back to, with spaces between: `https://app.example.com/ com.example.myapp://signed-in` |
+| `DATABASE_URL` and `SECRET` | Where sign-ins are kept, and what encrypts them |
+| `ALWAYS_ON` | `true` runs your own code with no app open |
 | `TRADERSPOST_BASE_URL` | Another TradersPost server, such as a pretend one |
 
 **The public API is not open to everyone yet.** Until it is, use the invented accounts. The [documentation](https://docs.traderspost.io) has the news.
@@ -70,9 +94,7 @@ What is shared by all such servers is in [`server/`](server). You need not chang
 
 - Set `ADDRESS` and `CLIENT_ADDRESSES`, and put `ADDRESS` in `client/.env`. When you change `scheme` in the `app.json` of the client, change it in `CLIENT_ADDRESSES` too.
 - Serve it over HTTPS, and limit how often one address may call it.
-- Run it where it never sleeps. A host that stops it when nobody calls also stops your alerts and strategies.
-- Who is signed in is kept in memory, by one process. **After a restart people sign in again, and nothing runs for them until they do.** To keep it, or to run
-  more than one process, use a store that encrypts the tokens, and one lock for all.
+- Set `DATABASE_URL` and `SECRET`. Without them everybody signs in again after each restart.
 - Everybody with a TradersPost account can sign in. Say in your code who may, if that is not what you want.
 
 ## License

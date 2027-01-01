@@ -1,8 +1,8 @@
 // The relay holds the live connections to TradersPost, and shares them.
 //
 // The devices of a person connect to this server, and to them it looks like the stream of TradersPost. Behind it there is one connection for each kind
-// of data, for all of their devices and for your own code, which also gets its data when no device is there. What a device subscribes to stays its own, so
-// TradersPost sends each its own snapshot. Nothing here knows what your app does.
+// of data, for all of their devices on this process and for your own code. It is made when somebody needs it, and ends soon after nobody does. What a
+// device subscribes to stays its own, so TradersPost sends each its own snapshot. Nothing here knows what your app does.
 
 package server
 
@@ -16,10 +16,10 @@ import (
 	"log"
 	"maps"
 	"net/http"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TradersPost/traderspost-go-sdk"
@@ -38,8 +38,8 @@ const (
 	helloWait = 10 * time.Second
 	// What a device may be behind before it is cut off. It then connects again and gets a snapshot.
 	deviceBehind = 1024
-	// What your own code may be behind.
-	ownBehind = 8192
+	// How long a connection to TradersPost stays when the last device left. A page that is loaded again, or a short loss, then costs nothing.
+	lingerLasts = 30 * time.Second
 	// TradersPost answers a repeated resync within 5 seconds with a refusal, and so does this server.
 	resyncEvery = 5 * time.Second
 	longestWait = 30 * time.Second
@@ -55,25 +55,25 @@ const (
 	closeBehind       websocket.StatusCode = 4509
 )
 
+// ticket opens one connection for the device that asked. It is in the store, as the connection can go to another process than the question.
 type ticket struct {
-	who      *session
-	person   *Person
-	endpoint traderspost.StreamEndpoint
-	ends     time.Time
+	Session  string
+	Endpoint traderspost.StreamEndpoint
 }
 
 type relay struct {
 	gate *gate
-	// ctx ends when the server stops.
-	ctx context.Context
+	// ctx ends when the server stops, and working is for what must end before the process does.
+	ctx     context.Context
+	working sync.WaitGroup
+	linger  time.Duration
 
-	lock    sync.Mutex
-	tickets map[string]ticket
-	people  map[string]*Person
+	lock   sync.Mutex
+	people map[string]*Person
 }
 
 func newRelay(ctx context.Context, g *gate) *relay {
-	return &relay{gate: g, ctx: ctx, tickets: map[string]ticket{}, people: map[string]*Person{}}
+	return &relay{gate: g, ctx: ctx, linger: lingerLasts, people: map[string]*Person{}}
 }
 
 // Person is a TradersPost account that is signed in, with the permissions it gave, on one or more devices.
@@ -87,26 +87,20 @@ type Person struct {
 	key   string
 	ctx   context.Context
 	stop  context.CancelFunc
-	heard chan traderspost.StreamMessage
+	// own is your own code, while it runs here.
+	own atomic.Pointer[own]
 
 	lock     sync.Mutex
 	sessions []*session
 	lines    map[traderspost.StreamEndpoint]*line
 	owned    map[traderspost.StreamEndpoint][]traderspost.StreamSubscription
-}
-
-// Subscribe gets your own code live data, which Config.Happened is told, for as long as the person is signed in, with no device needed.
-func (p *Person) Subscribe(endpoint traderspost.StreamEndpoint, subscription traderspost.StreamSubscription) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-	subscription.ID = fmt.Sprintf("own-%d", len(p.owned[endpoint])+1)
-	p.owned[endpoint] = append(p.owned[endpoint], subscription)
-	one := p.lineLocked(endpoint)
-	one.lock.Lock()
-	defer one.lock.Unlock()
-	if one.stream != nil {
-		one.stream.Subscribe(subscription)
-	}
+	count    int
+	// devices is how many are connected here, and since when there are none.
+	devices  int
+	lastLeft time.Time
+	working  bool
+	// look wakes work before its time.
+	look chan struct{}
 }
 
 // --- Who is there ---------------------------------------------------------------------------------------------------------------------
@@ -121,11 +115,7 @@ func (r *relay) joined(ctx context.Context, who *session) (*Person, error) {
 	if who.person != nil {
 		return who.person, nil
 	}
-	client, err := r.gate.clientOf(who.accessToken)
-	if err != nil {
-		return nil, err
-	}
-	account, err := client.Account.Get(ctx)
+	account, err := who.account(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -134,15 +124,13 @@ func (r *relay) joined(ctx context.Context, who *session) (*Person, error) {
 		may[i] = string(scope)
 	}
 	slices.Sort(may)
-	key := account.Id + " " + strings.Join(may, " ")
+	key := account.ID + " " + strings.Join(may, " ")
 
 	r.lock.Lock()
 	p := r.people[key]
-	made := p == nil
-	if made {
+	if p == nil {
 		p = &Person{
-			AccountID: account.Id, Name: account.Name, relay: r, key: key,
-			heard: make(chan traderspost.StreamMessage, ownBehind),
+			AccountID: account.ID, Name: account.Name, relay: r, key: key, look: make(chan struct{}, 1),
 			lines: map[traderspost.StreamEndpoint]*line{},
 			owned: map[traderspost.StreamEndpoint][]traderspost.StreamSubscription{},
 		}
@@ -156,14 +144,35 @@ func (r *relay) joined(ctx context.Context, who *session) (*Person, error) {
 	}
 	p.lock.Lock()
 	p.sessions = append(p.sessions, who)
+	if r.gate.app.AlwaysOn {
+		p.need()
+	}
 	p.lock.Unlock()
 	who.person = p
 	r.lock.Unlock()
-	if made {
-		go p.listen()
-	}
 
 	return p, nil
+}
+
+type account struct{ ID, Name string }
+
+// account is asked once for a sign-in, and is then in the store.
+func (s *session) account(ctx context.Context) (account, error) {
+	var is account
+	if found, err := s.gate.vault.load(ctx, s.personAt(), &is); found || err != nil {
+		return is, err
+	}
+	client, err := s.gate.clientOf(s.accessToken)
+	if err != nil {
+		return is, err
+	}
+	asked, err := client.Account.Get(ctx)
+	if err != nil {
+		return is, err
+	}
+	is = account{asked.Id, asked.Name}
+
+	return is, s.gate.vault.save(ctx, s.personAt(), is, s.ends)
 }
 
 // left ends the live data of a sign-in. The other devices of the person go on, and nothing is left when there are none.
@@ -176,7 +185,6 @@ func (r *relay) left(who *session) {
 		return
 	}
 	r.lock.Lock()
-	maps.DeleteFunc(r.tickets, func(_ string, one ticket) bool { return one.who == who })
 	p.lock.Lock()
 	p.sessions = slices.DeleteFunc(p.sessions, func(one *session) bool { return one == who })
 	over := len(p.sessions) == 0
@@ -208,7 +216,7 @@ func (p *Person) tokenOf(ctx context.Context) (string, *session, error) {
 	var last error = errSignInEnded
 	for _, who := range sessions {
 		if who.ends.Before(time.Now()) {
-			p.relay.left(who)
+			p.relay.gate.drop(who)
 
 			continue
 		}
@@ -218,7 +226,7 @@ func (p *Person) tokenOf(ctx context.Context) (string, *session, error) {
 		}
 		last = err
 		if errors.Is(err, errSignInEnded) {
-			p.relay.left(who)
+			p.relay.gate.drop(who)
 		}
 	}
 
@@ -232,33 +240,6 @@ func (p *Person) last(who *session) {
 	if at := slices.Index(p.sessions, who); at >= 0 {
 		p.sessions = append(slices.Delete(p.sessions, at, at+1), who)
 	}
-}
-
-// listen gives your own code what it subscribed to. It has a queue of its own, so slow code holds up no device.
-func (p *Person) listen() {
-	app := p.relay.gate.app
-	if app.SignedIn == nil || app.Happened == nil {
-		return
-	}
-	p.guard(func() { app.SignedIn(p) })
-	for {
-		select {
-		case <-p.ctx.Done():
-			return
-		case message := <-p.heard:
-			p.guard(func() { app.Happened(p.ctx, p, message) })
-		}
-	}
-}
-
-// guard keeps the server up when your own code panics.
-func (p *Person) guard(do func()) {
-	defer func() {
-		if failed := recover(); failed != nil {
-			log.Printf("Your own code failed: %v\n%s", failed, debug.Stack())
-		}
-	}()
-	do()
 }
 
 // --- The connection to TradersPost ----------------------------------------------------------------------------------------------------
@@ -277,6 +258,8 @@ type line struct {
 	hello   map[string]json.RawMessage
 	ready   chan struct{} // closed when there is a hello
 	devices map[*device]bool
+	// lastLeft is when the last device left.
+	lastLeft time.Time
 	// asked has the subscriptions of devices by the id this server gave them, and known has all by the id that TradersPost gave them.
 	asked map[string]*subscription
 	known map[string]*subscription
@@ -371,7 +354,7 @@ func (l *line) another(err error) {
 	switch {
 	case who == nil:
 	case errors.Is(err, traderspost.ErrAuthentication):
-		l.person.relay.left(who)
+		l.person.relay.gate.forget(who)
 	case errors.Is(err, traderspost.ErrStreamAccessRemoved):
 		l.person.last(who)
 	}
@@ -415,7 +398,7 @@ func (l *line) take(message traderspost.StreamMessage) {
 	frame := fields(raw)
 	var ids []string
 	_ = json.Unmarshal(frame["subscriptions"], &ids)
-	own := false
+	mine := false
 	l.lock.Lock()
 	defer l.lock.Unlock()
 	if ended, ok := message.(*traderspost.AckMessage); ok {
@@ -433,14 +416,14 @@ func (l *line) take(message traderspost.StreamMessage) {
 		for d := range l.devices {
 			d.write(frame)
 		}
-		own = true
+		mine = true
 	}
 	theirs := map[*device][]string{}
 	for _, id := range ids {
 		switch one := l.known[id]; {
 		case one == nil:
 		case one.device == nil:
-			own = true
+			mine = true
 		default:
 			theirs[one.device] = append(theirs[one.device], one.id)
 			if _, ok := message.(*traderspost.SnapshotMessage); ok && one.again {
@@ -449,17 +432,13 @@ func (l *line) take(message traderspost.StreamMessage) {
 		}
 	}
 	for d, ids := range theirs {
-		mine := maps.Clone(frame)
-		mine["subscriptions"] = encoded(ids)
-		d.number(mine)
-		d.write(mine)
+		theirs := maps.Clone(frame)
+		theirs["subscriptions"] = encoded(ids)
+		d.number(theirs)
+		d.write(theirs)
 	}
-	if own {
-		select {
-		case l.person.heard <- message:
-		default:
-			log.Printf("Your own code is too slow: a message of type %s was dropped", message.StreamType())
-		}
+	if own := l.person.own.Load(); own != nil && mine {
+		own.hear(message)
 	}
 }
 
@@ -552,20 +531,15 @@ func (r *relay) session(w http.ResponseWriter, q *http.Request, who *session, an
 	if answer.StatusCode != http.StatusCreated || json.Unmarshal(body["endpoints"], &endpoints) != nil {
 		return errNotASession
 	}
-	p, err := r.joined(q.Context(), who)
-	if err != nil {
-		return err
-	}
 	at := "ws" + strings.TrimPrefix(r.gate.address, "http")
 	ends := time.Now().Add(ticketLasts)
-	r.lock.Lock()
-	maps.DeleteFunc(r.tickets, func(_ string, one ticket) bool { return one.ends.Before(time.Now()) })
 	for name, endpoint := range endpoints {
 		secret := rand.Text()
-		r.tickets[hash(secret)] = ticket{who, p, traderspost.StreamEndpoint(name), ends}
+		if err := r.gate.vault.save(q.Context(), "ticket/"+hash(secret), ticket{who.key, traderspost.StreamEndpoint(name)}, ends); err != nil {
+			return err
+		}
 		endpoint["url"], endpoint["ticket"], endpoint["expires_at"] = encoded(at+"/stream/"+name), encoded(secret), encoded(ends.UTC())
 	}
-	r.lock.Unlock()
 	body["endpoints"] = encoded(endpoints)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, body)
@@ -575,15 +549,15 @@ func (r *relay) session(w http.ResponseWriter, q *http.Request, who *session, an
 
 var errNotASession = errors.New("not a streaming session")
 
-// take gives a ticket once.
-func (r *relay) take(secret string, endpoint traderspost.StreamEndpoint) (ticket, bool) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	key := hash(secret)
-	one, found := r.tickets[key]
-	delete(r.tickets, key)
+// take gives the sign-in of a ticket, once, and nil when it is not for this endpoint or too old, or the person signed out.
+func (r *relay) take(ctx context.Context, secret string, endpoint traderspost.StreamEndpoint) (*session, error) {
+	var one ticket
+	found, err := r.gate.vault.take(ctx, "ticket/"+hash(secret), &one)
+	if err != nil || !found || one.Endpoint != endpoint {
+		return nil, err
+	}
 
-	return one, found && one.endpoint == endpoint && one.ends.After(time.Now())
+	return r.gate.find(ctx, one.Session, true)
 }
 
 // connect is where a device connects. A browser can send the ticket only as a protocol, and others send a header. It is not a cookie, so any page may ask.
@@ -594,25 +568,32 @@ func (r *relay) connect(w http.ResponseWriter, q *http.Request) error {
 			secret = found
 		}
 	}
-	one, ok := r.take(secret, traderspost.StreamEndpoint(q.PathValue("endpoint")))
-	if !ok {
+	endpoint := traderspost.StreamEndpoint(q.PathValue("endpoint"))
+	who, err := r.take(q.Context(), secret, endpoint)
+	if err != nil {
+		return err
+	}
+	if who == nil {
 		return &refused{http.StatusUnauthorized, "unauthorized", "Open a new streaming session."}
+	}
+	p, err := r.joined(q.Context(), who)
+	if err != nil {
+		return err
 	}
 	socket, err := websocket.Accept(w, q, &websocket.AcceptOptions{Subprotocols: []string{subprotocol}, InsecureSkipVerify: true})
 	if err != nil {
 		return nil // it is answered already
 	}
 	d := &device{
-		who: one.who, socket: socket, send: make(chan []byte, deviceBehind), ended: make(chan struct{}),
+		who: who, socket: socket, send: make(chan []byte, deviceBehind), ended: make(chan struct{}),
 		subscriptions: map[string]*subscription{}, numbers: map[string]int64{},
 	}
-	d.serve(r.ctx, one)
+	d.serve(r.ctx, p, endpoint)
 
 	return nil
 }
 
-func (d *device) serve(ctx context.Context, one ticket) {
-	p := one.person
+func (d *device) serve(ctx context.Context, p *Person, endpoint traderspost.StreamEndpoint) {
 	p.lock.Lock()
 	if !slices.Contains(p.sessions, d.who) {
 		p.lock.Unlock()
@@ -620,7 +601,9 @@ func (d *device) serve(ctx context.Context, one ticket) {
 
 		return
 	}
-	l := p.lineLocked(one.endpoint)
+	p.devices++
+	p.need()
+	l := p.lineLocked(endpoint)
 	l.lock.Lock()
 	d.line = l
 	l.devices[d] = true
@@ -631,6 +614,7 @@ func (d *device) serve(ctx context.Context, one ticket) {
 
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	go d.check(ctx)
 	written := make(chan struct{})
 	go func() {
 		defer close(written)
@@ -651,6 +635,18 @@ func (d *device) serve(ctx context.Context, one ticket) {
 	<-written
 }
 
+// check ends the device when its person signed out in another process.
+func (d *device) check(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(checkEvery):
+			_, _ = d.line.person.relay.gate.find(ctx, d.who.key, false) // which ends its live data when it is over
+		}
+	}
+}
+
 func (d *device) greet() {
 	d.line.lock.Lock()
 	defer d.line.lock.Unlock()
@@ -664,7 +660,7 @@ func (d *device) greet() {
 	d.write(hello)
 }
 
-// leave takes the device off the line, and ends the line when nobody needs it any more.
+// leave takes the device off the line. The line ends a little later when nobody needs it any more.
 func (d *device) leave() {
 	l := d.line
 	l.person.lock.Lock()
@@ -678,9 +674,29 @@ func (d *device) leave() {
 		}
 		l.forget(one)
 	}
-	if len(l.devices) == 0 && len(l.person.owned[l.endpoint]) == 0 && l.person.lines[l.endpoint] == l {
-		delete(l.person.lines, l.endpoint)
-		l.stop()
+	l.lastLeft = time.Now()
+	l.person.devices--
+	l.person.lastLeft = l.lastLeft
+	time.AfterFunc(l.person.relay.linger, func() {
+		l.person.settle()
+		select {
+		case l.person.look <- struct{}{}:
+		default:
+		}
+	})
+}
+
+// settle ends the connections to TradersPost that nobody needs.
+func (p *Person) settle() {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	for endpoint, l := range p.lines {
+		l.lock.Lock()
+		if len(l.devices) == 0 && len(p.owned[endpoint]) == 0 && time.Since(l.lastLeft) >= p.relay.linger {
+			delete(p.lines, endpoint)
+			l.stop()
+		}
+		l.lock.Unlock()
 	}
 }
 
@@ -743,29 +759,39 @@ func (d *device) readAll(ctx context.Context, renew *time.Timer) {
 
 			return
 		}
+		if asked.Op == "reauthorize" {
+			d.reauthorize(ctx, asked, renew) // it asks the store, and the others do not wait for that
+
+			continue
+		}
 		d.line.lock.Lock()
-		d.do(asked, renew)
+		d.do(asked)
 		d.line.lock.Unlock()
 	}
 }
 
+func (d *device) reauthorize(ctx context.Context, asked command, renew *time.Timer) {
+	who, err := d.line.person.relay.take(ctx, asked.Ticket, d.line.endpoint)
+	if err != nil {
+		log.Printf("A device could not show that it is still signed in: %v", err)
+	}
+	if who != d.who {
+		d.refuse(asked.ID, "invalid_ticket", "Open a new streaming session.")
+
+		return
+	}
+	renew.Reset(deviceLasts)
+	d.say("reauthorized", asked.ID, map[string]any{"expires_at": time.Now().Add(deviceLasts).UTC()})
+}
+
 // do needs the lock of the line.
-func (d *device) do(asked command, renew *time.Timer) {
+func (d *device) do(asked command) {
 	l := d.line
 	one := d.subscriptions[asked.SubscriptionID]
 	switch asked.Op {
 	case "ping":
 		d.say("pong", asked.ID, nil)
 	case "visibility":
-	case "reauthorize":
-		next, ok := l.person.relay.take(asked.Ticket, l.endpoint)
-		if !ok || next.who != d.who {
-			d.refuse(asked.ID, "invalid_ticket", "Open a new streaming session.")
-
-			return
-		}
-		renew.Reset(deviceLasts)
-		d.say("reauthorized", asked.ID, map[string]any{"expires_at": time.Now().Add(deviceLasts).UTC()})
 	case "subscribe":
 		l.count++
 		id := fmt.Sprintf("sub-%d", l.count)

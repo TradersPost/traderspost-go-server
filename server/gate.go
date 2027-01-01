@@ -8,6 +8,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -16,7 +17,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -41,29 +41,55 @@ const (
 	registeredLasts = 29 * 24 * time.Hour
 	// A token that ends this soon is renewed first.
 	renewBefore = time.Minute
+	// A renewal is one call and a save, and no other process renews meanwhile.
+	renewalLasts = requestTimeout + 2*storeWait
+	// How long a process goes on with a sign-in that ended in another one.
+	checkEvery = time.Minute
 )
 
 var errSignInEnded = &refused{http.StatusUnauthorized, "unauthorized", "The sign-in has ended. Sign in again."}
 
 // registered is this server, as an app that TradersPost knows. Tokens are only renewed by the app they were given to.
 type registered struct {
-	oauth  *traderspost.OAuth
-	issuer string
-	ends   time.Time
+	ClientID string
+	Metadata *traderspost.OAuthMetadata
+	Ends     time.Time
 }
 
 // signIn is what is kept while the person is at TradersPost: what the client asked, and what this server asked for it.
 type signIn struct {
-	clientAddress, clientState, clientChallenge string
+	ClientAddress, ClientState, ClientChallenge string
 
-	traderspost         *registered
-	state, codeVerifier string
-	tokens              *traderspost.TokenSet
-	ends                time.Time
+	App                 registered
+	State, CodeVerifier string
+	Tokens              *tokens
 }
 
-// session is a device that is signed in. The lock is for the tokens.
+// tokens are those of TradersPost. They leave this server only to TradersPost, and into the store only encrypted.
+type tokens struct {
+	Access, Refresh string
+	Scopes          []traderspost.Scope
+	Ends            time.Time
+}
+
+func tokensOf(set *traderspost.TokenSet) tokens {
+	return tokens{set.AccessToken, set.RefreshToken, set.Scopes, set.ExpiresAt}
+}
+
+func (t tokens) expired() bool { return !t.Ends.IsZero() && time.Until(t.Ends) <= renewBefore }
+
+// saved is a session as the store has it.
+type saved struct {
+	App    registered
+	Tokens tokens
+	Scopes []traderspost.Scope
+	Ends   time.Time
+}
+
+// session is a device that is signed in, as this process knows it. The store has the truth.
 type session struct {
+	gate   *gate
+	key    string
 	oauth  *traderspost.OAuth
 	ends   time.Time
 	scopes []traderspost.Scope
@@ -73,11 +99,17 @@ type session struct {
 	person  *Person
 	over    bool
 
-	lock   sync.Mutex
-	tokens traderspost.TokenSet
+	// lock is for what follows.
+	lock    sync.Mutex
+	tokens  tokens
+	checked time.Time
 }
 
-// gate keeps everything in memory: after a restart people sign in again. To keep it, use a store that encrypts it, and one lock for all processes.
+// The keys in the store.
+func (s *session) at() string       { return "session/" + s.key }
+func (s *session) personAt() string { return "person/" + s.key }
+
+// gate knows the sign-ins. They are in the store, and what this process used is here too.
 type gate struct {
 	api, address, name string
 	// The only addresses a sign-in goes back to: a scheme of the app or a page.
@@ -85,31 +117,34 @@ type gate struct {
 	http            *http.Client
 	app             Config
 	relay           *relay
+	vault           *vault
 
 	// registering is held while this server registers, so that it does so once.
 	registering sync.Mutex
 	// lock is for what follows, and never held during a call.
-	lock       sync.Mutex
-	signIns    map[string]*signIn
-	sessions   map[string]*session
-	registered *registered
+	lock     sync.Mutex
+	sessions map[string]*session
 }
 
-func newGate(with Config) *gate {
+func newGate(with Config) (*gate, error) {
+	vault, err := newVault(with.Store, with.Secret)
+	if err != nil {
+		return nil, err
+	}
 	g := &gate{
 		api:      strings.TrimRight(with.API, "/"),
 		address:  strings.TrimRight(with.Address, "/"),
 		name:     with.Name,
 		http:     with.HTTPClient,
 		app:      with,
-		signIns:  map[string]*signIn{},
+		vault:    vault,
 		sessions: map[string]*session{},
 	}
 	for _, address := range with.ClientAddresses {
 		g.clientAddresses = append(g.clientAddresses, withoutPort(address))
 	}
 
-	return g
+	return g, nil
 }
 
 // addRoutes adds the sign-in. The calls under /v1/ go to passOn before the mux sees them, and live data comes from the relay.
@@ -118,7 +153,7 @@ func (g *gate) addRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /oauth/register", g.register)
 	mux.Handle("GET /oauth/authorize", handler(g.authorize))
 	mux.Handle("GET /oauth/back", handler(g.back))
-	mux.HandleFunc("POST /oauth/token", g.token)
+	mux.Handle("POST /oauth/token", handler(g.token))
 	mux.Handle("POST /oauth/revoke", handler(g.revoke))
 	mux.Handle("GET /stream/{endpoint}", handler(g.relay.connect))
 }
@@ -180,6 +215,10 @@ func (g *gate) authorize(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	oauth, err := g.oauthOf(known)
+	if err != nil {
+		return err
+	}
 	wanted := strings.Fields(asked.Get("scope"))
 	granted := slices.DeleteFunc(slices.Clone(g.app.Scopes), func(scope traderspost.Scope) bool {
 		return !slices.Contains(wanted, string(scope))
@@ -187,19 +226,22 @@ func (g *gate) authorize(w http.ResponseWriter, r *http.Request) error {
 	if len(granted) == 0 {
 		granted = []traderspost.Scope{traderspost.ScopeReadAccount}
 	}
-	ours, err := known.oauth.NewAuthorizationRequest(traderspost.AuthorizationParams{RedirectURI: g.address + "/oauth/back", Scopes: granted})
+	ours, err := oauth.NewAuthorizationRequest(traderspost.AuthorizationParams{RedirectURI: g.address + "/oauth/back", Scopes: granted})
 	if err != nil {
 		return err
 	}
-	g.keep(ours.State, &signIn{
-		clientAddress:   address,
-		clientState:     asked.Get("state"),
-		clientChallenge: asked.Get("code_challenge"),
-		traderspost:     known,
-		state:           ours.State,
-		codeVerifier:    ours.CodeVerifier,
-		ends:            time.Now().Add(signInLasts),
-	})
+	// In the store, as this server can fall asleep or the person can come back to another process.
+	err = g.vault.save(r.Context(), "signin/"+hash(ours.State), signIn{
+		ClientAddress:   address,
+		ClientState:     asked.Get("state"),
+		ClientChallenge: asked.Get("code_challenge"),
+		App:             known,
+		State:           ours.State,
+		CodeVerifier:    ours.CodeVerifier,
+	}, time.Now().Add(signInLasts))
+	if err != nil {
+		return err
+	}
 	http.Redirect(w, r, ours.URL, http.StatusFound)
 
 	return nil
@@ -207,70 +249,91 @@ func (g *gate) authorize(w http.ResponseWriter, r *http.Request) error {
 
 // back is where TradersPost sends the person. The tokens stay, and the client gets a code of this server.
 func (g *gate) back(w http.ResponseWriter, r *http.Request) error {
-	one := g.take(r.URL.Query().Get("state"))
-	if one == nil {
+	var one signIn
+	found, err := g.vault.take(r.Context(), "signin/"+hash(r.URL.Query().Get("state")), &one)
+	if err != nil {
+		return err
+	}
+	if !found {
 		return &refused{http.StatusBadRequest, "invalid_request", "This sign-in is over. Start it again."}
 	}
-	answer := url.Values{"state": {one.clientState}, "iss": {g.address}}
-	tokens, err := g.exchange(r, one)
+	answer := url.Values{"state": {one.ClientState}, "iss": {g.address}}
+	given, err := g.exchange(r, one)
 	var no *traderspost.OAuthError
 	switch {
 	case err == nil:
-		one.tokens = tokens
+		kept := tokensOf(given)
+		one.Tokens = &kept
 		code := rand.Text()
 		answer.Set("code", code)
-		g.keep(hash(code), one)
-		g.lock.Lock()
-		one.traderspost.ends = time.Now().Add(registeredLasts)
-		g.lock.Unlock()
+		if err := g.vault.save(r.Context(), "code/"+hash(code), one, time.Now().Add(signInLasts)); err != nil {
+			return err
+		}
+		one.App.Ends = time.Now().Add(registeredLasts)
+		if err := g.vault.save(r.Context(), g.registeredAt(), one.App, one.App.Ends); err != nil {
+			return err
+		}
 	case errors.As(err, &no) && no.Code == "access_denied":
 		answer.Set("error", "access_denied")
 	default:
 		answer.Set("error", "server_error")
 	}
 	mark := "?"
-	if strings.Contains(one.clientAddress, "?") {
+	if strings.Contains(one.ClientAddress, "?") {
 		mark = "&"
 	}
-	http.Redirect(w, r, one.clientAddress+mark+answer.Encode(), http.StatusFound)
+	http.Redirect(w, r, one.ClientAddress+mark+answer.Encode(), http.StatusFound)
 
 	return nil
 }
 
-func (g *gate) exchange(r *http.Request, one *signIn) (*traderspost.TokenSet, error) {
+func (g *gate) exchange(r *http.Request, one signIn) (*traderspost.TokenSet, error) {
 	at := g.address + "/oauth/back"
-	code, err := traderspost.ParseCallback(at+"?"+r.URL.RawQuery, one.state, one.traderspost.issuer)
+	code, err := traderspost.ParseCallback(at+"?"+r.URL.RawQuery, one.State, one.App.Metadata.Issuer)
 	if err != nil {
 		return nil, err
 	}
 
-	return one.traderspost.oauth.Exchange(r.Context(), traderspost.ExchangeParams{Code: code, RedirectURI: at, CodeVerifier: one.codeVerifier})
+	oauth, err := g.oauthOf(one.App)
+	if err != nil {
+		return nil, err
+	}
+
+	return oauth.Exchange(r.Context(), traderspost.ExchangeParams{Code: code, RedirectURI: at, CodeVerifier: one.CodeVerifier})
 }
 
 // token takes the code, once, for a token of this server.
-func (g *gate) token(w http.ResponseWriter, r *http.Request) {
-	one := g.take(hash(r.PostFormValue("code")))
-	if one == nil || one.tokens == nil || r.PostFormValue("redirect_uri") != one.clientAddress ||
-		subtle.ConstantTimeCompare([]byte(traderspost.CodeChallenge(r.PostFormValue("code_verifier"))), []byte(one.clientChallenge)) != 1 {
+func (g *gate) token(w http.ResponseWriter, r *http.Request) error {
+	var one signIn
+	found, err := g.vault.take(r.Context(), "code/"+hash(r.PostFormValue("code")), &one)
+	if err != nil {
+		return err
+	}
+	if !found || one.Tokens == nil || r.PostFormValue("redirect_uri") != one.ClientAddress ||
+		subtle.ConstantTimeCompare([]byte(traderspost.CodeChallenge(r.PostFormValue("code_verifier"))), []byte(one.ClientChallenge)) != 1 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 
-		return
+		return nil
 	}
 	token := rand.Text()
-	who := &session{oauth: one.traderspost.oauth, tokens: *one.tokens, scopes: one.tokens.Scopes, ends: time.Now().Add(sessionLasts)}
-	g.lock.Lock()
-	g.sessions[hash(token)] = who
-	g.lock.Unlock()
-	if g.app.SignedIn != nil {
+	made := saved{App: one.App, Tokens: *one.Tokens, Scopes: one.Tokens.Scopes, Ends: time.Now().Add(sessionLasts)}
+	if err := g.vault.save(r.Context(), "session/"+hash(token), made, made.Ends); err != nil {
+		return err
+	}
+	who, err := g.remember(hash(token), made)
+	if err != nil {
+		return err
+	}
+	if g.app.AlwaysOn {
 		// Your own code starts at the sign-in, and not only when the client first asks for something.
 		go func() {
 			if _, err := g.relay.joined(g.relay.ctx, who); err != nil {
-				log.Printf("Nothing runs yet for somebody who signed in: %v", err)
+				log.Printf("Your own code does not run yet for somebody who signed in, and is tried again: %v", err)
 			}
 		}()
 	}
-	may := make([]string, len(one.tokens.Scopes))
-	for i, scope := range one.tokens.Scopes {
+	may := make([]string, len(made.Scopes))
+	for i, scope := range made.Scopes {
 		may[i] = string(scope)
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -280,27 +343,56 @@ func (g *gate) token(w http.ResponseWriter, r *http.Request) {
 		"expires_in":   int(sessionLasts.Seconds()),
 		"scope":        strings.Join(may, " "),
 	})
+
+	return nil
 }
 
 // revoke signs out: here, and at TradersPost.
 func (g *gate) revoke(_ http.ResponseWriter, r *http.Request) error {
-	key := hash(r.PostFormValue("token"))
-	g.lock.Lock()
-	who := g.sessions[key]
-	delete(g.sessions, key)
-	g.lock.Unlock()
-	if who == nil {
+	ctx := context.WithoutCancel(r.Context())
+	who, err := g.find(ctx, hash(r.PostFormValue("token")), false)
+	if err != nil || who == nil {
+		return err
+	}
+	back, err := g.vault.hold(ctx, "renew/"+who.key, renewalLasts)
+	if err != nil {
+		return err
+	}
+	defer back()
+	// From the store, as another process may have renewed the tokens.
+	var now saved
+	found, err := g.vault.load(ctx, who.at(), &now)
+	if err != nil {
+		return err
+	}
+	g.forget(who)
+	if !found {
 		return nil
 	}
-	g.relay.left(who)
-	who.lock.Lock()
-	defer who.lock.Unlock()
-	token := who.tokens.RefreshToken
-	if token == "" {
-		token = who.tokens.AccessToken
-	}
 
-	return who.oauth.Revoke(context.WithoutCancel(r.Context()), token)
+	return who.oauth.Revoke(ctx, cmp.Or(now.Tokens.Refresh, now.Tokens.Access))
+}
+
+// forget ends a sign-in, here and in the store. The other processes find out within a minute.
+func (g *gate) forget(who *session) {
+	ctx, stop := context.WithTimeout(context.Background(), storeWait)
+	defer stop()
+	for _, key := range []string{who.at(), who.personAt()} {
+		if _, err := g.vault.Delete(ctx, key); err != nil {
+			log.Printf("A sign-in that is over is still in the store: %v", err)
+		}
+	}
+	g.drop(who)
+}
+
+// drop ends a sign-in in this process.
+func (g *gate) drop(who *session) {
+	g.lock.Lock()
+	if g.sessions[who.key] == who {
+		delete(g.sessions, who.key)
+	}
+	g.lock.Unlock()
+	g.relay.left(who)
 }
 
 // --- The calls ------------------------------------------------------------------------------------------------------------------------
@@ -388,113 +480,189 @@ func (g *gate) send(r *http.Request, who *session, body []byte) (*http.Response,
 
 func (g *gate) session(r *http.Request) (*session, error) {
 	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-	g.lock.Lock()
-	who := g.sessions[hash(token)]
-	g.lock.Unlock()
-	if !strings.EqualFold(scheme, "Bearer") || who == nil || who.ends.Before(time.Now()) {
-		return nil, &refused{http.StatusUnauthorized, "unauthorized", "Sign in first."}
+	if !strings.EqualFold(scheme, "Bearer") || token == "" {
+		return nil, errNobody
+	}
+	who, err := g.find(r.Context(), hash(token), false)
+	if err != nil {
+		log.Printf("The store did not say who it is: %v", err)
+
+		// Not a 401, as the client would sign out.
+		return nil, &refused{http.StatusServiceUnavailable, "not_ready", "Try again in a moment."}
+	}
+	if who == nil {
+		return nil, errNobody
 	}
 
 	return who, nil
 }
 
-// accessToken is the token for TradersPost, renewed when it is about to end. The renewal goes on when the caller gives up.
+var errNobody = &refused{http.StatusUnauthorized, "unauthorized", "Sign in first."}
+
+// find gives a sign-in by its key, or nil when there is none. What this process knows is compared with the store once a minute, or now.
+func (g *gate) find(ctx context.Context, key string, now bool) (*session, error) {
+	g.lock.Lock()
+	who := g.sessions[key]
+	g.lock.Unlock()
+	if who != nil {
+		if who.ends.Before(time.Now()) {
+			g.drop(who)
+
+			return nil, nil
+		}
+		who.lock.Lock()
+		fresh := !now && time.Since(who.checked) < checkEvery
+		who.lock.Unlock()
+		if fresh {
+			return who, nil
+		}
+	}
+	var is saved
+	found, err := g.vault.load(ctx, "session/"+key, &is)
+	switch {
+	case err != nil && who != nil:
+		log.Printf("The store did not say whether a sign-in still counts, so it does: %v", err)
+
+		return who, nil
+	case err != nil:
+		return nil, err
+	case !found && who != nil:
+		g.drop(who)
+
+		return nil, nil
+	case !found:
+		return nil, nil
+	case who == nil:
+		return g.remember(key, is)
+	}
+	who.lock.Lock()
+	who.checked = time.Now()
+	who.lock.Unlock()
+
+	return who, nil
+}
+
+// remember makes the one session of this process for a sign-in. Two would renew the same token.
+func (g *gate) remember(key string, is saved) (*session, error) {
+	oauth, err := g.oauthOf(is.App)
+	if err != nil {
+		return nil, err
+	}
+	g.lock.Lock()
+	defer g.lock.Unlock()
+	for _, one := range g.sessions {
+		if one.ends.Before(time.Now()) {
+			go g.drop(one) // it needs locks of its own
+		}
+	}
+	if who := g.sessions[key]; who != nil {
+		return who, nil
+	}
+	who := &session{gate: g, key: key, oauth: oauth, ends: is.Ends, scopes: is.Scopes, tokens: is.Tokens, checked: time.Now()}
+	g.sessions[key] = who
+
+	return who, nil
+}
+
+// accessToken is the token for TradersPost, renewed when it is about to end. The renewal goes on when the caller gives up. After a renewal
+// the access token from before works until its own end, so another process can go on with it.
 func (s *session) accessToken(ctx context.Context) (string, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	if !s.tokens.Expired(renewBefore) {
-		return s.tokens.AccessToken, nil
+	if !s.tokens.expired() {
+		return s.tokens.Access, nil
 	}
-	refreshToken := s.tokens.RefreshToken
-	if refreshToken == "" {
+	ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*renewalLasts)
+	defer stop()
+	vault := s.gate.vault
+	back, err := vault.hold(ctx, "renew/"+s.key, renewalLasts)
+	if err != nil {
+		return "", err
+	}
+	defer back()
+	var now saved
+	found, err := vault.load(ctx, s.at(), &now)
+	if err != nil {
+		return "", err
+	}
+	if !found || now.Tokens.Refresh == "" && now.Tokens.expired() {
 		return "", errSignInEnded
 	}
-	// Gone before it is sent: sending one twice ends the whole sign-in.
-	s.tokens.RefreshToken = ""
-	tokens, err := s.oauth.Refresh(context.WithoutCancel(ctx), traderspost.RefreshParams{RefreshToken: refreshToken})
+	s.tokens = now.Tokens
+	if !s.tokens.expired() {
+		return s.tokens.Access, nil // another process renewed it
+	}
+	given, err := s.oauth.Refresh(ctx, traderspost.RefreshParams{RefreshToken: s.tokens.Refresh})
 	var no *traderspost.OAuthError
 	switch {
 	case err == nil:
-		s.tokens = *tokens
+		s.tokens = tokensOf(given)
+		now.Tokens = s.tokens
+		s.save(ctx, now)
 
-		return tokens.AccessToken, nil
-	case !errors.As(err, &no):
-		return "", err
-	case no.Status == http.StatusTooManyRequests:
-		s.tokens.RefreshToken = refreshToken // it was refused before it was spent
-
-		return "", err
-	default:
-		return "", errSignInEnded
+		return s.tokens.Access, nil
+	case errors.As(err, &no) && no.Status == http.StatusTooManyRequests:
+		return "", err // it was refused before it was spent
 	}
+	// It is spent, or may be: sending one twice ends the whole sign-in.
+	if _, failed := vault.Delete(ctx, s.at()); failed != nil {
+		log.Printf("A sign-in that is over is still in the store: %v", failed)
+	}
+	if no == nil {
+		return "", err
+	}
+
+	return "", errSignInEnded
+}
+
+// save keeps the new tokens. Without it the sign-in ends with this process, so it tries more than once.
+func (s *session) save(ctx context.Context, now saved) {
+	for left := 2; ; left-- {
+		err := s.gate.vault.save(ctx, s.at(), now, now.Ends)
+		if err == nil {
+			return
+		}
+		if left == 0 {
+			log.Printf("New tokens were not saved, so somebody has to sign in again later: %v", err)
+
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// registeredAt is where the store has this server as an app. It is another app when its address changes.
+func (g *gate) registeredAt() string { return "app/" + hash(g.api+" "+g.address+" "+g.name) }
+
+func (g *gate) oauthOf(app registered) (*traderspost.OAuth, error) {
+	config := traderspost.OAuthConfig{BaseURL: g.api, HTTPClient: g.http, ClientID: app.ClientID}
+
+	return traderspost.NewOAuth(config.WithMetadata(app.Metadata))
 }
 
 // registration makes this server known to TradersPost, at the first sign-in.
-func (g *gate) registration(ctx context.Context) (*registered, error) {
+func (g *gate) registration(ctx context.Context) (registered, error) {
 	g.registering.Lock()
 	defer g.registering.Unlock()
-	g.lock.Lock()
-	known := g.registered
-	fresh := known != nil && time.Now().Before(known.ends)
-	g.lock.Unlock()
-	if fresh {
-		return known, nil
+	var known registered
+	if found, err := g.vault.load(ctx, g.registeredAt(), &known); found || err != nil {
+		return known, err
 	}
-	config := traderspost.OAuthConfig{BaseURL: g.api, HTTPClient: g.http}
-	unknown, err := traderspost.NewOAuth(config)
+	unknown, err := g.oauthOf(registered{})
 	if err != nil {
-		return nil, err
+		return known, err
 	}
 	metadata, err := unknown.Discover(ctx)
 	if err != nil {
-		return nil, err
+		return known, err
 	}
 	made, err := unknown.Register(ctx, traderspost.ClientRegistration{Name: g.name, RedirectURIs: []string{g.address + "/oauth/back"}})
 	if err != nil {
-		return nil, err
+		return known, err
 	}
-	config.ClientID = made.ClientID
-	oauth, err := traderspost.NewOAuth(config.WithMetadata(metadata))
-	if err != nil {
-		return nil, err
-	}
-	known = &registered{oauth: oauth, issuer: metadata.Issuer, ends: time.Now().Add(registeredLasts)}
-	g.lock.Lock()
-	g.registered = known
-	g.lock.Unlock()
+	known = registered{ClientID: made.ClientID, Metadata: metadata, Ends: time.Now().Add(registeredLasts)}
 
-	return known, nil
-}
-
-// keep adds a sign-in, and forgets the old ones and the old sessions.
-func (g *gate) keep(key string, one *signIn) {
-	g.lock.Lock()
-	defer g.lock.Unlock()
-	now := time.Now()
-	maps.DeleteFunc(g.signIns, func(_ string, one *signIn) bool { return one.ends.Before(now) })
-	maps.DeleteFunc(g.sessions, func(_ string, one *session) bool {
-		if one.ends.Before(now) {
-			go g.relay.left(one) // it needs locks of its own
-
-			return true
-		}
-
-		return false
-	})
-	g.signIns[key] = one
-}
-
-// take gives a sign-in once, and nil when there is none or it is too old.
-func (g *gate) take(key string) *signIn {
-	g.lock.Lock()
-	defer g.lock.Unlock()
-	one := g.signIns[key]
-	delete(g.signIns, key)
-	if one == nil || one.ends.Before(time.Now()) {
-		return nil
-	}
-
-	return one
+	return known, g.vault.save(ctx, g.registeredAt(), known, known.Ends)
 }
 
 // newHTTPClient sends a call once. net/http would send some again by itself when a connection that it kept turns out to be closed.

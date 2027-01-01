@@ -23,7 +23,7 @@ import (
 const (
 	serverAddress = "http://server.test"
 	clientAddress = "com.example.app://signed-in"
-	account       = `{"id": "00000000-0000-4000-b000-000000000001", "name": "Test account", "status": "paid", "timezone": "America/New_York", "is_active": true}`
+	testAccount   = `{"id": "00000000-0000-4000-b000-000000000001", "name": "Test account", "status": "paid", "timezone": "America/New_York", "is_active": true}`
 )
 
 var allowed = []Allow{
@@ -88,7 +88,7 @@ func (f *fakeTradersPost) RoundTrip(r *http.Request) (*http.Response, error) {
 
 		return no, nil
 	case path == "/v1/account":
-		return answer(200, account), nil
+		return answer(200, testAccount), nil
 	default:
 		return answer(200, fmt.Sprintf(`{"asked": %q}`, r.URL.RequestURI())), nil
 	}
@@ -113,11 +113,18 @@ type client struct {
 }
 
 func start(t *testing.T) client {
-	fake := &fakeTradersPost{refreshTokens: map[string]bool{}, lasts: 3600}
-	s := New(t.Context(), Config{
+	return process(t, &fakeTradersPost{refreshTokens: map[string]bool{}, lasts: 3600}, nil, "")
+}
+
+// process is one process of the app. Those with the same store and secret share the sign-ins.
+func process(t *testing.T, fake *fakeTradersPost, store Store, secret string) client {
+	s, err := New(t.Context(), Config{
 		Name: "test", API: "https://api.test", Address: serverAddress, ClientAddresses: []string{clientAddress, "http://localhost/"},
-		Allowed: allowed, Scopes: scopes, HTTPClient: &http.Client{Transport: fake},
+		Allowed: allowed, Scopes: scopes, HTTPClient: &http.Client{Transport: fake}, Store: store, Secret: secret,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.Handle("GET /hello", func(w http.ResponseWriter, r *http.Request, who *Person) error {
 		account, err := who.Client.Account.Get(r.Context())
 		if err != nil {
@@ -206,7 +213,7 @@ func TestTheClientGetsATokenOfThisServerAndNeverOneOfTradersPost(t *testing.T) {
 	equal(c, strings.Contains(taken, "access-1") || strings.Contains(taken, "refresh"), false)
 
 	token := c.signIn()
-	equal(c, c.call("GET", "/v1/account", token, "").Body.String(), account)
+	equal(c, c.call("GET", "/v1/account", token, "").Body.String(), testAccount)
 	equal(c, c.call("GET", "/hello", token, "").Body.String(), `{"hello":"Test account"}`+"\n")
 	equal(c, len(c.fake.to("/v1/account")), 3) // once more to learn who it is
 	for _, call := range c.fake.to("/v1/account") {

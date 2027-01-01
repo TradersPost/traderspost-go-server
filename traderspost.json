@@ -8,6 +8,6 @@
         "start": ["go", "run", "."],
         "demo": ["go", "run", ".", "--demo"],
         "test": ["go", "test", "./..."],
-        "nameIn": ["go.mod", ".gitignore", "app.go", "alerts.go", "alerts_test.go", "README.md"]
+        "nameIn": ["go.mod", ".gitignore", "app.go", "alerts.go", "alerts_test.go", "postgres_test.go", "README.md"]
     }
 }
