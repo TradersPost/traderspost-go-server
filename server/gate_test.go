@@ -48,6 +48,8 @@ type fakeTradersPost struct {
 	refreshTokens        map[string]bool
 	lasts                int
 	silent, busy, closed bool
+	// lost takes a renewal, and loses the answer.
+	lost bool
 }
 
 func (f *fakeTradersPost) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -80,6 +82,9 @@ func (f *fakeTradersPost) RoundTrip(r *http.Request) (*http.Response, error) {
 		delete(f.refreshTokens, form.Get("refresh_token"))
 		f.count++
 		f.refreshTokens[fmt.Sprintf("refresh-%d", f.count)] = true
+		if f.lost {
+			return nil, errors.New("the answer was lost")
+		}
 
 		return answer(200, fmt.Sprintf(`{"access_token": "access-%d", "refresh_token": "refresh-%d", "expires_in": %d, "scope": "read:account"}`, f.count, f.count, f.lasts)), nil
 	case f.closed:
@@ -348,16 +353,35 @@ func TestARenewalGoesOnWhenTheCallerGivesUp(t *testing.T) {
 	equal(c, len(c.fake.to("/oauth/token")), 2)
 }
 
-func TestARefreshTokenIsNeverSentTwice(t *testing.T) {
+func TestNobodyIsSignedOutWhileTradersPostIsDown(t *testing.T) {
 	c := start(t)
 	c.fake.lasts = 30
 	token := c.signIn()
 	c.fake.silent = true
-	c.status(504, "GET", "/v1/account", token)
+	c.status(503, "GET", "/v1/account", token)
+	c.status(503, "GET", "/hello", token)
+	equal(c, len(c.fake.to("/v1/account")), 0)
 	c.fake.silent = false
+	c.status(200, "GET", "/v1/account", token)
+}
+
+func TestASignInEndsWhenTheNewTokensWereLost(t *testing.T) {
+	c := start(t)
+	c.fake.lasts = 30
+	token := c.signIn()
+	c.fake.lost = true
+	c.status(503, "GET", "/v1/account", token)
+	c.fake.lost = false
 	c.status(401, "GET", "/v1/account", token)
 	c.status(401, "GET", "/hello", token)
-	equal(c, len(c.fake.to("/oauth/token")), 2)
+	equal(c, len(c.fake.to("/oauth/token")), 3)
+}
+
+func TestACallCanBeTooLarge(t *testing.T) {
+	c := start(t)
+	body := strings.Repeat("x", largestCall+1)
+	equal(t, c.call("POST", "/v1/streaming/sessions", c.signIn(), body).Code, 413)
+	equal(t, len(c.fake.to("/v1/streaming/sessions")), 0)
 }
 
 func TestARefusedRenewalIsA401(t *testing.T) {
@@ -376,7 +400,7 @@ func TestARefreshTokenThatWasNotSpentIsKept(t *testing.T) {
 	c.fake.lasts = 30
 	token := c.signIn()
 	c.fake.busy = true
-	c.status(504, "GET", "/v1/account", token)
+	c.status(503, "GET", "/v1/account", token)
 	c.fake.busy = false
 	c.status(200, "GET", "/v1/account", token)
 }

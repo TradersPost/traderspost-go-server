@@ -32,7 +32,7 @@ For AI coding agents and for people. It is the server of a trading app on [Trade
 1. **A token of TradersPost never leaves this server.** Not in an answer, an address, a log or an error. The client has a token of this server and nothing else.
 2. **Never send an order again by yourself,** and never let an HTTP library do it. When an order got no answer, the broker may have it: look at the orders first.
 3. **Allow only the calls the app needs.** Add one line to `allowed` for each, as narrow as it can be, and a test that its neighbors are still refused.
-4. **A refresh token is sent once.** Sending one twice ends the sign-in. One renewal runs at a time, in all processes together, and one without an answer is not repeated.
+4. **One renewal of a token at a time,** in all processes together. TradersPost ends a sign-in when it gets a refresh token that it already renewed.
 5. **A sign-in only goes back to `CLIENT_ADDRESSES`.** Never to an address that merely looks like one of them.
 6. **No cookies.** The token comes in the `Authorization` header. With a cookie any page could make calls for the person.
 7. **Trade in paper accounts unless the person says otherwise.** Real money needs `write:trading:live` in `scopes` and a clear yes from them.

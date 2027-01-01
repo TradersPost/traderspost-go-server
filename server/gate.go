@@ -35,6 +35,7 @@ var (
 
 const (
 	requestTimeout = 30 * time.Second
+	largestCall    = 1 << 20
 	signInLasts    = 10 * time.Minute
 	sessionLasts   = 30 * 24 * time.Hour
 	// TradersPost deletes an app that nobody signed in to for 30 days.
@@ -410,7 +411,11 @@ func (g *gate) passOn(w http.ResponseWriter, r *http.Request) error {
 	}) {
 		return &refused{http.StatusForbidden, "not_allowed_here", "The server of this app does not pass on this call."}
 	}
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, largestCall))
+	var large *http.MaxBytesError
+	if errors.As(err, &large) {
+		return &refused{http.StatusRequestEntityTooLarge, "too_large", "The call is too large."}
+	}
 	if err != nil {
 		return &refused{http.StatusBadRequest, "invalid_request", "The call did not arrive whole."}
 	}
@@ -487,8 +492,7 @@ func (g *gate) session(r *http.Request) (*session, error) {
 	if err != nil {
 		log.Printf("The store did not say who it is: %v", err)
 
-		// Not a 401, as the client would sign out.
-		return nil, &refused{http.StatusServiceUnavailable, "not_ready", "Try again in a moment."}
+		return nil, errNotReady
 	}
 	if who == nil {
 		return nil, errNobody
@@ -497,7 +501,11 @@ func (g *gate) session(r *http.Request) (*session, error) {
 	return who, nil
 }
 
-var errNobody = &refused{http.StatusUnauthorized, "unauthorized", "Sign in first."}
+var (
+	errNobody = &refused{http.StatusUnauthorized, "unauthorized", "Sign in first."}
+	// Not a 401, as the client would sign out. The call was not sent.
+	errNotReady = &refused{http.StatusServiceUnavailable, "not_ready", "Nothing was sent. Try again in a moment."}
+)
 
 // find gives a sign-in by its key, or nil when there is none. What this process knows is compared with the store once a minute, or now.
 func (g *gate) find(ctx context.Context, key string, now bool) (*session, error) {
@@ -601,18 +609,18 @@ func (s *session) accessToken(ctx context.Context) (string, error) {
 		s.save(ctx, now)
 
 		return s.tokens.Access, nil
-	case errors.As(err, &no) && no.Status == http.StatusTooManyRequests:
-		return "", err // it was refused before it was spent
-	}
-	// It is spent, or may be: sending one twice ends the whole sign-in.
-	if _, failed := vault.Delete(ctx, s.at()); failed != nil {
-		log.Printf("A sign-in that is over is still in the store: %v", failed)
-	}
-	if no == nil {
-		return "", err
-	}
+	case errors.As(err, &no) && no.Status >= 400 && no.Status < 500 && no.Status != http.StatusTooManyRequests:
+		if _, failed := vault.Delete(ctx, s.at()); failed != nil {
+			log.Printf("A sign-in that is over is still in the store: %v", failed)
+		}
 
-	return "", errSignInEnded
+		return "", errSignInEnded
+	}
+	// It is tried again at the next call. When TradersPost did renew it and only the answer was lost, that ends the sign-in, which nobody could
+	// have used any more. When it did not, such as while it was down, nobody is signed out.
+	log.Printf("A token was not renewed, and is tried again: %v", err)
+
+	return "", errNotReady
 }
 
 // save keeps the new tokens. Without it the sign-in ends with this process, so it tries more than once.
