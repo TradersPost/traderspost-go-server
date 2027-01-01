@@ -48,7 +48,7 @@ func newApp(ctx context.Context, with relay.Config) (*relay.Relay, error) {
 	return s, nil
 }
 
-// start is called when your code begins for a person: when they open the app, or with ALWAYS_ON as soon as they signed in and after each restart.
+// start is called when your code begins for a person: when their app opens live data, or with ALWAYS_ON as soon as they signed in and after each restart.
 // What it subscribes to goes on until they close the app, or with ALWAYS_ON for as long as they are signed in.
 func (a *app) start(who *relay.Person) {
 	who.Subscribe(traderspost.TradingStream, traderspost.TradingSubscription())
