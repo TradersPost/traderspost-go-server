@@ -1,5 +1,5 @@
-github.com/TradersPost/traderspost-go-relay v0.1.1 h1:O4O1A/wayC8VRnjTFMDT1S+rNGqrds163hYq6FwpRVM=
-github.com/TradersPost/traderspost-go-relay v0.1.1/go.mod h1:pttK4/3zPS2xL5eksw6u02Qs5aqWKI7tqT6SxiLtwRU=
+github.com/TradersPost/traderspost-go-relay v0.1.2 h1:09TWXDAXw3eyrxIG5WNjsxEWvRWCdTmCJwCJAd7qUBI=
+github.com/TradersPost/traderspost-go-relay v0.1.2/go.mod h1:pttK4/3zPS2xL5eksw6u02Qs5aqWKI7tqT6SxiLtwRU=
 github.com/TradersPost/traderspost-go-sdk v0.7.0 h1:ScU4qSeozXCcxe4GtvPY1KtnQxSCGuJa6JmL5+VNh+A=
 github.com/TradersPost/traderspost-go-sdk v0.7.0/go.mod h1:Y+MpbtHTSGyALfxZ7/Ox35YuHJTqCU04CN0sDcfxXOw=
 github.com/coder/websocket v1.8.17 h1:nA5x7JVYEZI8GU0EG97skw9fhLA7pmsODOSM8En1JdU=
