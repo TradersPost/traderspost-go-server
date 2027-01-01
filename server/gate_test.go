@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"context"
@@ -25,6 +25,13 @@ const (
 	clientAddress = "com.example.app://signed-in"
 	account       = `{"id": "00000000-0000-4000-b000-000000000001", "name": "Test account", "status": "paid", "timezone": "America/New_York", "is_active": true}`
 )
+
+var allowed = []Allow{
+	{"GET", regexp.MustCompile(`^/v1(/[A-Za-z0-9%][A-Za-z0-9._~:=!%-]*)+$`)},
+	{"POST", regexp.MustCompile(`^/v1/streaming/sessions$`)},
+}
+
+var scopes = []traderspost.Scope{traderspost.ScopeReadAccount, traderspost.ScopeReadTrading, traderspost.ScopeWriteTradingPaper, traderspost.ScopeStreamMarket, traderspost.ScopeStreamTrading}
 
 var verifier = strings.Repeat("v", 43)
 
@@ -107,9 +114,21 @@ type client struct {
 
 func start(t *testing.T) client {
 	fake := &fakeTradersPost{refreshTokens: map[string]bool{}, lasts: 3600}
-	with := settings{api: "https://api.test", address: serverAddress, clientAddresses: []string{clientAddress, "http://localhost/"}}
+	s := New(t.Context(), Config{
+		Name: "test", API: "https://api.test", Address: serverAddress, ClientAddresses: []string{clientAddress, "http://localhost/"},
+		Allowed: allowed, Scopes: scopes, HTTPClient: &http.Client{Transport: fake},
+	})
+	s.Handle("GET /hello", func(w http.ResponseWriter, r *http.Request, who *Person) error {
+		account, err := who.Client.Account.Get(r.Context())
+		if err != nil {
+			return err
+		}
+		WriteJSON(w, http.StatusOK, map[string]string{"hello": account.Name})
 
-	return client{t, newApp(with, &http.Client{Transport: fake}), fake}
+		return nil
+	})
+
+	return client{t, s, fake}
 }
 
 func (c client) call(method, path, token, body string) *httptest.ResponseRecorder {
@@ -170,7 +189,7 @@ func query(t client, answer *httptest.ResponseRecorder) url.Values {
 	return to.Query()
 }
 
-func equal[T comparable](t client, got, want T) {
+func equal[T comparable](t testing.TB, got, want T) {
 	t.Helper()
 	if got != want {
 		t.Errorf("got %v and not %v", got, want)
@@ -189,7 +208,7 @@ func TestTheClientGetsATokenOfThisServerAndNeverOneOfTradersPost(t *testing.T) {
 	token := c.signIn()
 	equal(c, c.call("GET", "/v1/account", token, "").Body.String(), account)
 	equal(c, c.call("GET", "/hello", token, "").Body.String(), `{"hello":"Test account"}`+"\n")
-	equal(c, len(c.fake.to("/v1/account")), 2)
+	equal(c, len(c.fake.to("/v1/account")), 3) // once more to learn who it is
 	for _, call := range c.fake.to("/v1/account") {
 		equal(c, call.Header.Get("Authorization"), "Bearer access-2")
 	}
@@ -241,10 +260,10 @@ func TestOnlyAllowedCallsArePassedOn(t *testing.T) {
 }
 
 func TestACallIsSentOnceEvenWithoutAnAnswer(t *testing.T) {
-	c := start(t)
 	before := allowed
 	t.Cleanup(func() { allowed = before })
-	allowed = []call{{"POST", regexp.MustCompile(`^/v1/orders$`)}}
+	allowed = []Allow{{"POST", regexp.MustCompile(`^/v1/orders$`)}}
+	c := start(t)
 	token := c.signIn()
 	c.fake.silent = true
 	answer := c.call("POST", "/v1/orders", token, `{"symbol": "AAPL"}`)

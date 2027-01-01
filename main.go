@@ -30,12 +30,12 @@ func serve(ctx context.Context, with settings) error {
 	}
 	// No access log: an address of a sign-in has a code in it.
 	fmt.Printf("The server listens on http://%s:%s\n", with.host, with.port)
-	server := &http.Server{Handler: newApp(with, newHTTPClient()), ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: newApp(ctx, with.Config), ReadHeaderTimeout: 10 * time.Second}
 	stopped := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
 		// The calls that are under way get their answer first.
-		wait, cancel := context.WithTimeout(context.Background(), requestTimeout)
+		wait, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		stopped <- server.Shutdown(wait)
 	}()

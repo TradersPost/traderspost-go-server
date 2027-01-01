@@ -18,10 +18,11 @@ For AI coding agents and for people. It is the server of a trading app on [Trade
 
 | File | What is in it |
 | ---- | ------------- |
-| `app.go` | **`/hello`: your own code starts here.** The settings too |
-| `gate.go` | The sign-in, `allowed` and `scopes`, and passing calls on |
+| `app.go` | **Your own code starts here.** `allowed`, `scopes` and the settings too |
+| `alerts.go` | An example that runs with no app open: it tells of every fill |
 | `main.go` | Starts the server |
-| `gate_test.go` | The tests, with a TradersPost that is made up |
+| `server/` | What all such servers share: `gate.go` has the sign-in and the calls, `relay.go` the live data. Change your own code and not this |
+| `server/*_test.go` | The tests, with a TradersPost that is made up |
 
 `traderspost.json` has the commands for tools.
 
@@ -36,6 +37,9 @@ For AI coding agents and for people. It is the server of a trading app on [Trade
 7. **Trade in paper accounts unless the person says otherwise.** Real money needs `write:trading:live` in `scopes` and a clear yes from them.
 8. **Everybody trades only in accounts of their own.** Never use one person's sign-in for another, and never copy trades between people. TradersPost does not allow it.
 9. **Never use a real account to try something.**
+10. **`happened` can hear a thing twice, and miss one.** After an interruption there is a snapshot of what is true now. Compare it with what you knew, as
+    `alerts.go` does, before you act. Code that sends orders must look at the open orders and the position first.
+11. **After a restart nothing is known.** What must last goes in a database.
 
 A change of what the server does comes with a test.
 

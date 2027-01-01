@@ -4,7 +4,7 @@
 // But the tokens of TradersPost stay here. The client gets a token of this server, which opens nothing else. It is sent in a header and never in a
 // cookie, so no other page can use it and there is nothing to forge.
 
-package main
+package server
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/url"
@@ -26,27 +27,6 @@ import (
 
 	"github.com/TradersPost/traderspost-go-sdk"
 )
-
-type call struct {
-	method string
-	path   *regexp.Regexp
-}
-
-// What the client may call: it can read everything, and open the live stream. Anything else is refused, orders too. Add what your app needs, one line
-// each, such as {"POST", regexp.MustCompile(`^/v1/connection-accounts/[^/]+/orders$`)}.
-var allowed = []call{
-	{"GET", regexp.MustCompile(`^/v1(/[A-Za-z0-9%][A-Za-z0-9._~:=!%-]*)+$`)},
-	{"POST", regexp.MustCompile(`^/v1/streaming/sessions$`)},
-}
-
-// What the client may ask for. Trading with real money is not in it.
-var scopes = []traderspost.Scope{
-	traderspost.ScopeReadAccount,
-	traderspost.ScopeReadTrading,
-	traderspost.ScopeWriteTradingPaper,
-	traderspost.ScopeStreamMarket,
-	traderspost.ScopeStreamTrading,
-}
 
 var (
 	sentOn   = []string{"Accept", "Content-Type", "Idempotency-Key"}
@@ -82,10 +62,17 @@ type signIn struct {
 	ends                time.Time
 }
 
-// session is somebody who is signed in. The lock is for the tokens.
+// session is a device that is signed in. The lock is for the tokens.
 type session struct {
 	oauth  *traderspost.OAuth
 	ends   time.Time
+	scopes []traderspost.Scope
+
+	// joining is held while the person is looked up. A sign-in that is over joins nobody.
+	joining sync.Mutex
+	person  *Person
+	over    bool
+
 	lock   sync.Mutex
 	tokens traderspost.TokenSet
 }
@@ -96,6 +83,8 @@ type gate struct {
 	// The only addresses a sign-in goes back to: a scheme of the app or a page.
 	clientAddresses []string
 	http            *http.Client
+	app             Config
+	relay           *relay
 
 	// registering is held while this server registers, so that it does so once.
 	registering sync.Mutex
@@ -106,23 +95,24 @@ type gate struct {
 	registered *registered
 }
 
-func newGate(with settings, name string, client *http.Client) *gate {
+func newGate(with Config) *gate {
 	g := &gate{
-		api:      strings.TrimRight(with.api, "/"),
-		address:  with.address,
-		name:     name,
-		http:     client,
+		api:      strings.TrimRight(with.API, "/"),
+		address:  strings.TrimRight(with.Address, "/"),
+		name:     with.Name,
+		http:     with.HTTPClient,
+		app:      with,
 		signIns:  map[string]*signIn{},
 		sessions: map[string]*session{},
 	}
-	for _, address := range with.clientAddresses {
+	for _, address := range with.ClientAddresses {
 		g.clientAddresses = append(g.clientAddresses, withoutPort(address))
 	}
 
 	return g
 }
 
-// addRoutes adds the sign-in. The calls under /v1/ go to passOn before the mux sees them.
+// addRoutes adds the sign-in. The calls under /v1/ go to passOn before the mux sees them, and live data comes from the relay.
 func (g *gate) addRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /.well-known/oauth-authorization-server", g.about)
 	mux.HandleFunc("POST /oauth/register", g.register)
@@ -130,12 +120,13 @@ func (g *gate) addRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /oauth/back", handler(g.back))
 	mux.HandleFunc("POST /oauth/token", g.token)
 	mux.Handle("POST /oauth/revoke", handler(g.revoke))
+	mux.Handle("GET /stream/{endpoint}", handler(g.relay.connect))
 }
 
-// --- For your own calls ---------------------------------------------------------------------------------------------------------------
+// --- For calls of the app -------------------------------------------------------------------------------------------------------------
 
-// traderspost is the SDK for the person who sent the request. The error is a 401 when nobody is signed in, or the sign-in has ended.
-func (g *gate) traderspost(r *http.Request) (*traderspost.Client, error) {
+// whoIs is the person who sent the request. The error is a 401 when nobody is signed in, or the sign-in has ended.
+func (g *gate) whoIs(r *http.Request) (*Person, error) {
 	who, err := g.session(r)
 	if err != nil {
 		return nil, err
@@ -145,11 +136,11 @@ func (g *gate) traderspost(r *http.Request) (*traderspost.Client, error) {
 		return nil, err
 	}
 
-	return traderspost.NewClient(
-		traderspost.WithTokenProvider(who.accessToken),
-		traderspost.WithBaseURL(g.api),
-		traderspost.WithHTTPClient(g.http),
-	)
+	return g.relay.joined(r.Context(), who)
+}
+
+func (g *gate) clientOf(token traderspost.TokenProvider) (*traderspost.Client, error) {
+	return traderspost.NewClient(traderspost.WithTokenProvider(token), traderspost.WithBaseURL(g.api), traderspost.WithHTTPClient(g.http))
 }
 
 // --- The sign-in, as the client sees it -----------------------------------------------------------------------------------------------
@@ -190,7 +181,7 @@ func (g *gate) authorize(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	wanted := strings.Fields(asked.Get("scope"))
-	granted := slices.DeleteFunc(slices.Clone(scopes), func(scope traderspost.Scope) bool {
+	granted := slices.DeleteFunc(slices.Clone(g.app.Scopes), func(scope traderspost.Scope) bool {
 		return !slices.Contains(wanted, string(scope))
 	})
 	if len(granted) == 0 {
@@ -266,9 +257,18 @@ func (g *gate) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := rand.Text()
+	who := &session{oauth: one.traderspost.oauth, tokens: *one.tokens, scopes: one.tokens.Scopes, ends: time.Now().Add(sessionLasts)}
 	g.lock.Lock()
-	g.sessions[hash(token)] = &session{oauth: one.traderspost.oauth, tokens: *one.tokens, ends: time.Now().Add(sessionLasts)}
+	g.sessions[hash(token)] = who
 	g.lock.Unlock()
+	if g.app.SignedIn != nil {
+		// Your own code starts at the sign-in, and not only when the client first asks for something.
+		go func() {
+			if _, err := g.relay.joined(g.relay.ctx, who); err != nil {
+				log.Printf("Nothing runs yet for somebody who signed in: %v", err)
+			}
+		}()
+	}
 	may := make([]string, len(one.tokens.Scopes))
 	for i, scope := range one.tokens.Scopes {
 		may[i] = string(scope)
@@ -292,6 +292,7 @@ func (g *gate) revoke(_ http.ResponseWriter, r *http.Request) error {
 	if who == nil {
 		return nil
 	}
+	g.relay.left(who)
 	who.lock.Lock()
 	defer who.lock.Unlock()
 	token := who.tokens.RefreshToken
@@ -312,14 +313,30 @@ func (g *gate) passOn(w http.ResponseWriter, r *http.Request) error {
 	}
 	// As it came: r.URL.Path is decoded.
 	path, _, _ := strings.Cut(r.RequestURI, "?")
-	if strings.Contains(strings.ToLower(path), "%2e") || !slices.ContainsFunc(allowed, func(one call) bool {
-		return one.method == r.Method && one.path.MatchString(path)
+	if strings.Contains(strings.ToLower(path), "%2e") || !slices.ContainsFunc(g.app.Allowed, func(one Allow) bool {
+		return one.Method == r.Method && one.Path.MatchString(path)
 	}) {
 		return &refused{http.StatusForbidden, "not_allowed_here", "The server of this app does not pass on this call."}
 	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		return &refused{http.StatusBadRequest, "invalid_request", "The call did not arrive whole."}
+	}
+	// Opening live data changes nothing, and is not for your own code.
+	opening := r.Method == http.MethodPost && path == "/v1/streaming/sessions"
+	var change *Change
+	if r.Method != http.MethodGet && !opening && (g.app.Before != nil || g.app.After != nil) {
+		person, err := g.relay.joined(r.Context(), who)
+		if err != nil {
+			return err
+		}
+		change = &Change{Person: person, Method: r.Method, Path: path, Body: body}
+		if g.app.Before != nil {
+			if err := g.app.Before(r.Context(), change); err != nil {
+				return err
+			}
+			body = change.Body
+		}
 	}
 	answer, content, err := g.send(r, who, body)
 	var no *refused
@@ -328,6 +345,15 @@ func (g *gate) passOn(w http.ResponseWriter, r *http.Request) error {
 	}
 	if err != nil {
 		return &refused{http.StatusGatewayTimeout, "no_answer", "TradersPost did not answer. The call may have arrived: look before you repeat it."}
+	}
+	if opening {
+		if err := g.relay.session(w, r, who, answer, content); !errors.Is(err, errNotASession) {
+			return err
+		}
+	}
+	if change != nil && g.app.After != nil {
+		change.Status, change.Answer = answer.StatusCode, content
+		change.Person.guard(func() { g.app.After(context.WithoutCancel(r.Context()), change) })
 	}
 	w.Header()["Content-Type"] = nil // without one net/http would guess
 	copyHeaders(w.Header(), answer.Header, sentBack)
@@ -446,7 +472,15 @@ func (g *gate) keep(key string, one *signIn) {
 	defer g.lock.Unlock()
 	now := time.Now()
 	maps.DeleteFunc(g.signIns, func(_ string, one *signIn) bool { return one.ends.Before(now) })
-	maps.DeleteFunc(g.sessions, func(_ string, one *session) bool { return one.ends.Before(now) })
+	maps.DeleteFunc(g.sessions, func(_ string, one *session) bool {
+		if one.ends.Before(now) {
+			go g.relay.left(one) // it needs locks of its own
+
+			return true
+		}
+
+		return false
+	})
 	g.signIns[key] = one
 }
 
